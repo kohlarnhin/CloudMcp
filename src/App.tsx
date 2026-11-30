@@ -3,6 +3,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { Activity, BookOpen, FolderKey, Info, ListChecks, MessageSquareText, Plug, SlidersHorizontal, Stethoscope, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { AboutPage } from './components/AboutPage';
+import { UpdateDialog } from './components/AppUpdateRow';
 import { AddDirectoryDialog } from './components/AddDirectoryDialog';
 import { DiagnosticsPage } from './components/Diagnostics';
 import { DirectoriesPage } from './components/DirectoriesPage';
@@ -65,7 +66,7 @@ const navGroups: Array<{ label: string; items: NavItem[] }> = [
 export function App() {
   const appearance = useAppearance();
   const [view, setView] = useState<View>({ page: 'status' });
-  const appUpdate = useAppUpdate(() => setView({ page: 'about' }));
+  const appUpdate = useAppUpdate();
   const { data, busy, loadError, refresh, action } = useSnapshot();
   const [directory, setDirectory] = useState<string | null>(null);
   const current: Page = view.page === 'execution' ? view.back : view.page;
@@ -94,7 +95,7 @@ export function App() {
           <div className="min-w-0 flex-1" data-tauri-drag-region>
             <div className="flex items-center gap-1.5" data-tauri-drag-region>
               <h1 className="sidebar-brand-title" data-tauri-drag-region>CloudMCP</h1>
-              <button type="button" className="sidebar-version" onClick={() => setView({ page: 'about' })}
+              <button type="button" className="sidebar-version" onClick={() => { if (updateReady) appUpdate.openDialog(); else setView({ page: 'about' }); }}
                 title={updateReady ? '发现新版本，点击查看' : '查看版本与更新'}>
                 v{__APP_VERSION__}
                 {updateReady && <span className="h1-status-dot" data-tone="error" aria-label="有新版本" />}
@@ -156,6 +157,7 @@ export function App() {
           onOpenExecutions={() => setView({ page: 'executions' })} onOpenExecution={run => openExecution(run, 'diagnostics')} />}
         {view.page === 'settings' && <SettingsPage data={data} refresh={refresh} appearance={appearance} />}
         {view.page === 'about' && <AboutPage data={data} appUpdate={appUpdate} />}
+        <UpdateDialog controller={appUpdate} />
         {view.page === 'execution' && <ExecutionPage key={view.runId} workspace={view.workspace} runId={view.runId}
           snapshotRun={data.executions.find(run => run.run_id === view.runId)} refresh={refresh}
           backLabel={view.back === 'diagnostics' ? '返回诊断' : '返回执行记录'}

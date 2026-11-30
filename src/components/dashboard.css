@@ -624,3 +624,28 @@ button.status-tile:hover { border-color: rgba(0, 0, 0, .18); }
 .status-info-value { display: flex; min-width: 0; flex: 1; align-items: center; gap: 8px; font-size: 13px; }
 .status-info-value code { font: 12.5px var(--font-code); }
 .status-info-row > :last-child:not(.status-info-value) { flex: none; }
+
+/* 更新弹窗 */
+.update-versions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  padding: 14px 18px;
+  border: .5px solid rgba(0, 0, 0, .12);
+  border-radius: 12px;
+}
+:root.dark .update-versions, :root.dark .update-notes { border-color: rgba(255, 255, 255, .12); }
+.update-versions > div { display: flex; min-width: 96px; flex-direction: column; align-items: center; gap: 4px; }
+.update-versions span { color: var(--h1-label); font-size: 11.5px; }
+.update-versions strong { font: 600 18px var(--font-code); }
+.update-notes { min-height: 88px; padding: 12px 16px; border: .5px solid rgba(0, 0, 0, .12); border-radius: 12px; }
+.release-notes { display: flex; flex-direction: column; gap: 8px; font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.release-notes h4 { margin-top: 4px; font-size: 13px; font-weight: 600; }
+.release-notes h4:first-child { margin-top: 0; }
+.release-notes ul, .release-notes ol { display: flex; flex-direction: column; gap: 3px; padding-left: 18px; }
+.release-notes ul { list-style: disc; }
+.release-notes ol { list-style: decimal; }
+.release-notes li::marker { color: var(--h1-label); }
+.release-notes code { padding: 1px 5px; border-radius: 5px; background: var(--h1-hover); font: 12px var(--font-code); }
+.update-error { padding: 10px 14px; border-radius: 10px; background: color-mix(in srgb, hsl(var(--destructive)) 10%, transparent); color: hsl(var(--destructive)); font-size: 12.5px; overflow-wrap: anywhere; }
