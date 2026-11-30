@@ -14,16 +14,21 @@ use std::sync::Arc;
 /// Gateway tools for forwarded local MCP servers; offered while at least one is enabled.
 const PROXY_TOOLS: [&str; 3] = ["proxy_list", "proxy_tools", "proxy_call"];
 
+/// Skill tools; offered while at least one skill is enabled.
+const SKILL_TOOLS: [&str; 2] = ["skill_list", "skill_read"];
+
 /// Tools that only exist while Codex delegation is enabled in the local settings.
 const CODEX_TOOLS: [&str; 2] = ["codex_exec", "codex_portal"];
 
 #[derive(Clone)]
 pub struct Gateway {
     store: Arc<Store>,
-    codex_enabled: bool,
-    pi_enabled: bool,
     /// Names of the enabled forwarded MCP servers when this session started.
     proxied: Vec<String>,
+    /// Enabled skills when this session started.
+    skills: Vec<crate::skills::Skill>,
+    /// The instructions for the local delegation mode: the user's own or the default.
+    instructions: String,
     tool_router: ToolRouter<Self>,
 }
 impl Gateway {
@@ -45,6 +50,13 @@ impl Gateway {
                 tool_router.remove_route(name);
             }
         }
+        let skills = crate::skills::enabled(&store);
+        if skills.is_empty() {
+            for name in SKILL_TOOLS {
+                tool_router.remove_route(name);
+            }
+        }
+        let instructions = crate::prompts::active(&store, &config.local_agent);
         if !codex_enabled {
             for name in CODEX_TOOLS {
                 tool_router.remove_route(name);
@@ -55,9 +67,9 @@ impl Gateway {
         }
         Self {
             store,
-            codex_enabled,
-            pi_enabled,
             proxied,
+            skills,
+            instructions,
             tool_router,
         }
     }
@@ -124,6 +136,13 @@ struct MutateArgs {
     recursive: Option<bool>,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
+struct SkillReadArgs {
+    /// Skill name from skill_list.
+    name: String,
+    /// File inside the skill folder, relative to it. Defaults to SKILL.md.
+    path: Option<String>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
 struct ProxyToolsArgs {
     /// Server name from proxy_list.
     server: String,
@@ -185,6 +204,26 @@ impl Gateway {
             &workspace,
             executions::pi(self.store.clone(), p).await,
         )
+    }
+    #[tool(
+        description = "List the skills the user installed in CloudMCP with their descriptions and the extra files each one ships. Call skill_read before doing work a skill describes."
+    )]
+    fn skill_list(&self) -> CallToolResult {
+        let result = crate::skills::list(&self.store).map(|skills| {
+            json!(skills
+                .into_iter()
+                .filter(|s| s.enabled)
+                .map(|s| json!({ "name": s.name, "description": s.description, "files": s.files }))
+                .collect::<Vec<_>>())
+        });
+        self.result("skill.list", "", result)
+    }
+    #[tool(
+        description = "Read a skill's SKILL.md (default) or another file in the skill folder by relative path, at most 64 KiB. SKILL.md results also list the folder's files."
+    )]
+    fn skill_read(&self, Parameters(p): Parameters<SkillReadArgs>) -> CallToolResult {
+        let result = crate::skills::read(&self.store, &p.name, p.path.as_deref(), true);
+        self.result("skill.read", &p.name, result)
     }
     #[tool(
         description = "List the local MCP servers this machine forwards through CloudMCP (stdio processes and localhost endpoints a remote agent cannot reach directly), with their descriptions and connection state."
@@ -402,33 +441,6 @@ impl Gateway {
         self.result("fs.search", &target, result)
     }
 }
-const INSTRUCTIONS_DIRECT: &str = concat!(
-    "CloudMCP exposes local filesystem tools and persistent background commands to remote agents. ",
-    "Codex delegation is turned off on this machine: there is no codex_exec, and you, the calling agent, read, edit, build, test, commit and release directly. ",
-    "Start with workspace_list and use the authorized directory NAME as workspace. ",
-    "Prefer fs_edit when modifying existing files; read with fs_read line mode to locate the text first, and fs_search to find code. ",
-    "command_exec runs with the developer toolchain: Git with the user's config and SSH keys, cargo/rustup, pnpm/npm/yarn/bun, and Xcode command line tools, all inside a sandbox that only writes to authorized directories, toolchain caches and temp directories. ",
-    "Start long builds and tests with command_exec and follow them with execution_wait and execution_output instead of polling. ",
-    "Verify the diff and the project's checks yourself before committing; commit, push or release only when the user asked for it. ",
-    "When switching agents, query execution_list for the directory and inspect execution_get. Reuse request_id when retrying lost responses. ",
-    "Public home paths use ~/ as an alias for this machine's home directory. ",
-    "Use relative file paths, paginated logs and fs_image to retrieve only needed evidence."
-);
-
-const INSTRUCTIONS_PI: &str = concat!(
-    "CloudMCP exposes local filesystem tools, persistent background commands and the local Pi coding agent to remote agents. ",
-    "Start with workspace_list and use the authorized directory NAME as workspace. ",
-    "Delegate implementation work to Pi with pi_exec: give the goal, constraints and acceptance criteria, then follow it with execution_wait. ",
-    "Pi uses the user's own models, keys, MCP servers and codemode, and works with full access on this machine. ",
-    "Keep decisions with yourself: after each Pi round, inspect the diff with fs_read/fs_search or command_exec (git diff) and run the project's checks. ",
-    "If acceptance fails, record needs_work with execution_review and resume the same Pi session_id with a new request_id and the confirmed findings. ",
-    "Small edits can be made directly with fs_edit; command_exec runs with the developer toolchain (Git with the user's config, cargo, pnpm/npm, Xcode tools) in a sandbox that writes only to authorized directories, toolchain caches and temp directories. ",
-    "Commit, push or release only when the user asked for it. ",
-    "When switching agents, query execution_list for the directory and inspect execution_get. Reuse request_id when retrying lost responses. ",
-    "Public home paths use ~/ as an alias for this machine's home directory. ",
-    "Use relative file paths, paginated logs and fs_image to retrieve only needed evidence."
-);
-
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Gateway {
     fn get_info(&self) -> ServerConfig {
@@ -441,6 +453,11 @@ impl ServerHandler for Gateway {
             ));
             info.instructions = Some(text);
         }
+        if let Some(extra) = crate::skills::instructions(&self.skills) {
+            let mut text = info.instructions.take().unwrap_or_default();
+            text.push_str(&extra);
+            info.instructions = Some(text);
+        }
         info
     }
 }
@@ -450,34 +467,7 @@ impl Gateway {
         let mut info = ServerConfig::default();
         info.server_info = rmcp::model::Implementation::new("cloudmcp", env!("CARGO_PKG_VERSION"));
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
-        if self.pi_enabled {
-            info.instructions = Some(INSTRUCTIONS_PI.into());
-            return info;
-        }
-        if !self.codex_enabled {
-            info.instructions = Some(INSTRUCTIONS_DIRECT.into());
-            return info;
-        }
-        info.instructions = Some(
-            concat!(
-                "CloudMCP exposes local filesystem tools and persistent background executions to remote agents. ",
-                "Start with workspace_list and use the authorized directory NAME as workspace. ",
-                "Prefer fs_edit when modifying existing files; read with fs_read line mode to locate the text first. ",
-                "Use execution_wait instead of repeatedly calling execution_get while a command or Codex run is in progress. ",
-                "When switching agents, query execution_list for the directory and inspect execution_get. ",
-                "Resume the exact registered Codex session_id only after the previous execution has stopped. ",
-                "Reuse request_id when retrying lost responses. command_exec uses the macOS directory sandbox. ",
-                "codex_exec uses local Codex credentials and gives full host access by default. Use delegation=review for read-only review. ",
-                "Execution records, session IDs, and local process state are independent of remote connections and account limits. ",
-                "For development delivery with codex-delegate, use delegation=implement to leave the changes in the worktree. The calling agent owns decisions, tags, commits, pushes, releases and deployments. ",
-                "Independently verify the diff and applicable tests after each round. If acceptance fails, record needs_work with execution_review, then send the confirmed findings to codex_exec with the same session_id and a new request_id. Verify again after rework. ",
-                "On acceptance, record completed and perform the authorized scoped Git commit through command_exec. When release is requested and authorized, run the project's release workflow as the caller. Finish after confirming acceptance and the requested commit or release results, or report a concrete blocker. ",
-                "For an unknown execution, inspect the process and explicitly confirm it has stopped before starting another round. ",
-                "Public home paths use ~/ as an alias for this machine's home directory. ",
-                "Use relative file paths, paginated logs and fs_image to retrieve only needed evidence."
-            )
-            .into(),
-        );
+        info.instructions = Some(self.instructions.clone());
         info
     }
 }

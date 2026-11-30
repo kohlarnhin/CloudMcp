@@ -688,6 +688,53 @@ fn read_source(source: &str, path: PathBuf) -> Option<ImportSource> {
     })
 }
 
+/// Parses a configuration the user pasted: the `mcpServers` JSON most clients use, VS Code's
+/// `servers`, a bare map of servers, a single server object, or Codex `[mcp_servers.*]` TOML.
+pub fn parse_pasted(text: &str) -> ImportSource {
+    let text = text.trim();
+    let mut skipped = Vec::new();
+    let result = if text.starts_with('{') || text.starts_with('"') {
+        let value = serde_json::from_str::<Value>(text)
+            .or_else(|first| {
+                serde_json::from_str::<Value>(&format!("{{{text}}}")).map_err(|_| first)
+            })
+            .map_err(|e| format!("JSON 格式不正确：{e}"));
+        value.map(|value| {
+            let looks_like_server = |v: &Value| {
+                v.get("command").is_some() || v.get("url").is_some() || v.get("serverUrl").is_some()
+            };
+            let entries =
+                if let Some(map) = value.get("mcpServers").or_else(|| value.get("servers")) {
+                    map.clone()
+                } else if let Some(map) = value.pointer("/mcp/servers") {
+                    map.clone()
+                } else if looks_like_server(&value) {
+                    let name = value["name"].as_str().unwrap_or("server").to_owned();
+                    json!({ name: value })
+                } else {
+                    value
+                };
+            parse_json_servers(&json!({ "mcpServers": entries }), "JSON", &mut skipped)
+        })
+    } else {
+        parse_codex(text, &mut skipped).map_err(|e| format!("既不是 JSON，也不是 Codex TOML：{e}"))
+    };
+    let (servers, error) = match result {
+        Ok(servers) if servers.is_empty() && skipped.is_empty() => {
+            (servers, Some("没有找到 MCP 服务器配置。".to_owned()))
+        }
+        Ok(servers) => (servers, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    ImportSource {
+        source: "JSON".into(),
+        path: String::new(),
+        servers,
+        skipped,
+        error,
+    }
+}
+
 /// MCP configurations of other clients found on this machine.
 pub fn import_sources() -> Vec<ImportSource> {
     let Some(home) = dirs::home_dir() else {
@@ -732,6 +779,28 @@ pub fn import(store: &Store, servers: Vec<ProxyServer>) -> AppResult<Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_pasted_configurations() {
+        let full = parse_pasted(
+            r#"{"mcpServers":{"context7":{"command":"npx","args":["-y","@upstash/context7-mcp"]}}}"#,
+        );
+        assert_eq!(full.servers[0].name, "context7");
+        assert_eq!(full.servers[0].args, ["-y", "@upstash/context7-mcp"]);
+        let vscode = parse_pasted(
+            r#"{"servers":{"linear":{"type":"http","url":"https://mcp.linear.app/mcp"}}}"#,
+        );
+        assert_eq!(vscode.servers[0].transport, "http");
+        let bare =
+            parse_pasted(r#""a": {"command":"uvx","args":["a"]}, "b": {"url":"http://x/mcp"}"#);
+        assert_eq!(bare.servers.len(), 2);
+        let single = parse_pasted(r#"{"name":"solo","command":"node","args":["s.js"]}"#);
+        assert_eq!(single.servers[0].name, "solo");
+        let toml = parse_pasted("[mcp_servers.docs]\ncommand = \"npx\"\nargs = [\"docs\"]\n");
+        assert_eq!(toml.servers[0].name, "docs");
+        assert!(parse_pasted("{oops").error.unwrap().contains("JSON"));
+        assert!(parse_pasted("{}").error.is_some());
+    }
 
     #[test]
     fn imports_json_and_codex_shapes() {

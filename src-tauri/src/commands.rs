@@ -1,5 +1,5 @@
 use crate::{
-    cloudflare, executions, portal, privacy, proxy, server,
+    cloudflare, executions, portal, privacy, prompts, proxy, server, skills,
     store::{AppResult, Settings, Store},
     tunnel,
 };
@@ -177,6 +177,10 @@ pub fn proxy_import_sources() -> Value {
     json!(proxy::import_sources())
 }
 #[tauri::command]
+pub fn proxy_parse(text: String) -> Value {
+    json!(proxy::parse_pasted(&text))
+}
+#[tauri::command]
 pub fn proxy_import(
     state: State<'_, Arc<Store>>,
     servers: Vec<proxy::ProxyServer>,
@@ -188,4 +192,58 @@ pub fn proxy_import(
 #[tauri::command]
 pub async fn portal_status() -> AppResult<Value> {
     portal::call(portal::Action::Status).await
+}
+
+#[tauri::command]
+pub fn prompts_get(state: State<'_, Arc<Store>>) -> Value {
+    prompts::overview(&state)
+}
+#[tauri::command]
+pub fn prompts_save(
+    state: State<'_, Arc<Store>>,
+    mode: String,
+    text: Option<String>,
+) -> AppResult<()> {
+    prompts::save(&state, &mode, text)
+}
+#[tauri::command]
+pub fn skill_list(state: State<'_, Arc<Store>>) -> AppResult<Value> {
+    Ok(json!(skills::list(&state)?))
+}
+#[tauri::command]
+pub fn skill_read(state: State<'_, Arc<Store>>, name: String) -> AppResult<Value> {
+    skills::read(&state, &name, None, false)
+}
+#[tauri::command]
+pub fn skill_save(
+    state: State<'_, Arc<Store>>,
+    name: String,
+    content: String,
+    original: Option<String>,
+) -> AppResult<String> {
+    skills::save(&state, &name, &content, original.as_deref())
+}
+#[tauri::command]
+pub fn skill_remove(state: State<'_, Arc<Store>>, name: String) -> AppResult<()> {
+    skills::remove(&state, &name)
+}
+#[tauri::command]
+pub fn skill_toggle(state: State<'_, Arc<Store>>, name: String, enabled: bool) -> AppResult<()> {
+    skills::set_enabled(&state, &name, enabled)
+}
+#[tauri::command]
+pub fn skill_import_sources() -> Value {
+    json!(skills::import_sources())
+}
+#[tauri::command]
+pub fn skill_scan(path: String) -> Value {
+    json!(skills::scan(std::path::Path::new(&path)))
+}
+#[tauri::command]
+pub fn skill_parse(text: String) -> Value {
+    skills::parse_pasted(&text)
+}
+#[tauri::command]
+pub fn skill_import(state: State<'_, Arc<Store>>, paths: Vec<String>) -> AppResult<Vec<String>> {
+    skills::import(&state, paths)
 }

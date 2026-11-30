@@ -164,8 +164,27 @@ function previewPortal(): PortalStatus {
 
 const proxyServers: ProxyServer[] = [
   { name: 'filesystem', enabled: true, transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '~/Projects'], env: {}, cwd: '', url: '', headers: {}, description: '读写 ~/Projects 下的文件', source: 'Pi', connected: true },
+  { name: 'chrome-devtools', enabled: true, transport: 'stdio', command: '/Users/me/.local/share/mise/installs/node/22.11.0/bin/node', args: ['/Users/me/Software/tools/chrome-devtools-mcp/build/src/index.js', '--isolated', '--headless', '--executablePath=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'], env: { DEBUG: '0' }, cwd: '', url: '', headers: {}, description: '', source: 'Claude Code' },
   { name: 'figma-local', enabled: false, transport: 'http', command: '', args: [], env: {}, cwd: '', url: 'http://127.0.0.1:3845/mcp', headers: {}, description: '', source: '' },
 ];
+
+
+const previewSkills: Array<{ name: string; description: string; enabled: boolean; files: string[]; content: string }> = [
+  { name: 'release-notes', description: '根据 git log 和合并的 PR 生成中文发布说明，按新功能、修复、破坏性变更分组。', enabled: true, files: ['scripts/changes.sh', 'template.md'],
+    content: '---\nname: release-notes\ndescription: 根据 git log 和合并的 PR 生成中文发布说明。\n---\n\n# Release notes\n' },
+  { name: 'tauri-release', description: '发布 CloudMCP：同步 package.json、tauri.conf.json、Cargo.toml、Cargo.lock 的版本号，提交到 main 后推送同名标签触发 GitHub macOS Release。', enabled: true, files: [],
+    content: '---\nname: tauri-release\ndescription: 发布 CloudMCP。\n---\n' },
+  { name: 'webapp-testing', description: 'Use Playwright to screenshot and verify local web apps, including very long descriptions that should be clamped to two lines in the list instead of pushing the layout sideways.', enabled: false, files: ['scripts/with_server.py'],
+    content: '---\nname: webapp-testing\ndescription: Playwright testing.\n---\n' },
+];
+const previewPrompts: Record<string, string | null> = { none: null, codex: null, pi: null };
+const previewDefaults: Record<string, string> = {
+  none: 'CloudMCP exposes local filesystem tools and persistent background commands to remote agents. Codex delegation is turned off on this machine: there is no codex_exec, and you, the calling agent, read, edit, build, test, commit and release directly. Start with workspace_list and use the authorized directory NAME as workspace. Prefer fs_edit when modifying existing files; read with fs_read line mode to locate the text first, and fs_search to find code. command_exec runs with the developer toolchain…',
+  codex: 'CloudMCP exposes local filesystem tools and persistent background executions to remote agents. Start with workspace_list and use the authorized directory NAME as workspace. codex_exec uses local Codex credentials…',
+  pi: 'CloudMCP exposes local filesystem tools, persistent background commands and the local Pi coding agent to remote agents. Delegate implementation work to Pi with pi_exec…',
+};
+const frontName = (text: string) => /^---[\s\S]*?^name:\s*(.+)$/m.exec(text)?.[1]?.trim().replace(/^["']|["']$/g, '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-') ?? '';
+const frontDescription = (text: string) => /^description:\s*(.+)$/m.exec(text)?.[1]?.trim() ?? '';
 
 export function previewNative(command: string, args?: Record<string, unknown>) {
   switch (command) {
@@ -189,6 +208,61 @@ export function previewNative(command: string, args?: Record<string, unknown>) {
       snapshot.cloudflare.managed_tunnel = true;
       return { hostname };
     }
+    case 'skill_list':
+      return previewSkills.map(({ content: _content, ...skill }) => ({ ...skill }));
+    case 'skill_read':
+      return { content: previewSkills.find(s => s.name === args?.name)?.content ?? '' };
+    case 'skill_toggle': {
+      const skill = previewSkills.find(s => s.name === args?.name);
+      if (skill) skill.enabled = Boolean(args?.enabled);
+      return null;
+    }
+    case 'skill_save': {
+      const content = String(args?.content ?? '');
+      const existing = previewSkills.find(s => s.name === (args?.original ?? args?.name));
+      if (existing) Object.assign(existing, { name: args?.name, content, description: frontDescription(content) });
+      else previewSkills.push({ name: String(args?.name), content, description: frontDescription(content), enabled: true, files: [] });
+      previewSkills.sort((a, b) => a.name.localeCompare(b.name));
+      return args?.name;
+    }
+    case 'skill_remove':
+      previewSkills.splice(previewSkills.findIndex(s => s.name === args?.name), 1);
+      return null;
+    case 'skill_parse': {
+      const text = String(args?.text ?? '');
+      return { name: frontName(text), description: frontDescription(text) };
+    }
+    case 'skill_import_sources':
+      return [
+        { source: 'Claude Code', path: '/Users/me/.claude/skills', skills: [
+          { name: 'frontend-design', description: 'Create distinctive, production-grade frontend interfaces with high design quality.', path: '/Users/me/.claude/skills/frontend-design' },
+          { name: 'webapp-testing', description: 'Toolkit for interacting with and testing local web applications using Playwright, with a description long enough to be truncated at the end of the row.', path: '/Users/me/.claude/skills/webapp-testing' },
+          { name: 'pdf', description: 'Extract text and tables from PDFs, fill forms, merge and split documents.', path: '/Users/me/.claude/skills/pdf' },
+        ] },
+        { source: 'Codex', path: '/Users/me/.codex/skills', skills: [
+          { name: 'codex-delegate', description: '把实施委派给本机 Codex 并验收。', path: '/Users/me/.codex/skills/codex-delegate' },
+        ] },
+      ];
+    case 'skill_scan':
+      return [{ name: 'my-skill', description: '从文件夹选择的 Skill。', path: String(args?.path) + '/my-skill' }];
+    case 'skill_import': {
+      const paths = (args?.paths as string[]) ?? [];
+      const added = paths.map(path => {
+        const base = path.split('/').pop() ?? 'skill';
+        let name = base; let n = 2;
+        while (previewSkills.some(s => s.name === name)) name = `${base}-${n++}`;
+        previewSkills.push({ name, description: '导入的 Skill。', enabled: true, files: [], content: `---\nname: ${name}\ndescription: 导入的 Skill。\n---\n` });
+        return name;
+      });
+      return added;
+    }
+    case 'prompts_get':
+      return { active: snapshot.settings.local_agent, modes: (['none', 'codex', 'pi'] as const).map(mode => ({ mode, default: previewDefaults[mode], custom: previewPrompts[mode] })) };
+    case 'prompts_save': {
+      const text = (args?.text as string | null)?.trim() || null;
+      previewPrompts[String(args?.mode)] = text && text !== previewDefaults[String(args?.mode)] ? text : null;
+      return null;
+    }
     case 'proxy_list':
       return proxyServers.map(server => ({ ...server }));
     case 'proxy_toggle': {
@@ -211,7 +285,22 @@ export function previewNative(command: string, args?: Record<string, unknown>) {
       return [{ source: 'Pi', path: '~/.pi/agent/mcp.json', skipped: ['legacy（SSE 传输不支持）'], error: null, servers: [
         { name: 'github', enabled: true, transport: 'http', command: '', args: [], env: {}, cwd: '', url: 'https://api.githubcopilot.com/mcp/', headers: { Authorization: 'Bearer ${GITHUB_TOKEN}' }, description: '', source: 'Pi' },
         { name: 'filesystem', enabled: true, transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '~/Projects'], env: {}, cwd: '', url: '', headers: {}, description: '', source: 'Pi' },
-      ] }];
+      ] }, { source: 'Claude Code', path: '/Users/me/.claude.json', skipped: [], error: null, servers: [
+        { name: 'chrome-devtools', enabled: true, transport: 'stdio', command: '/Users/me/.local/share/mise/installs/node/22.11.0/bin/node', args: ['/Users/me/Software/tools/chrome-devtools-mcp/build/src/index.js', '--isolated', '--headless'], env: {}, cwd: '', url: '', headers: {}, description: '', source: 'Claude Code' },
+      ] }, { source: 'Cursor', path: '~/.cursor/mcp.json', skipped: [], error: null, servers: [] }];
+    case 'proxy_parse': {
+      try {
+        const value = JSON.parse(String(args?.text ?? ''));
+        const entries = value.mcpServers ?? value.servers ?? value;
+        const servers = Object.entries(entries as Record<string, Record<string, unknown>>).map(([name, entry]) => ({
+          name, enabled: true, transport: entry.command ? 'stdio' : 'http', command: String(entry.command ?? ''),
+          args: (entry.args as string[]) ?? [], env: {}, cwd: '', url: String(entry.url ?? ''), headers: {}, description: '', source: 'JSON',
+        }));
+        return { source: 'JSON', path: '', servers, skipped: [], error: servers.length ? null : '没有找到 MCP 服务器配置。' };
+      } catch (error) {
+        return { source: 'JSON', path: '', servers: [], skipped: [], error: `JSON 格式不正确：${String(error)}` };
+      }
+    }
     case 'proxy_import': {
       const servers = args?.servers as ProxyServer[];
       proxyServers.push(...servers);

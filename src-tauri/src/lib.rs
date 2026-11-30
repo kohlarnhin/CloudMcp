@@ -6,9 +6,11 @@ mod headless;
 mod mcp;
 mod portal;
 mod privacy;
+mod prompts;
 mod proxy;
 mod server;
 mod shell;
+mod skills;
 mod store;
 mod tunnel;
 mod worker;
@@ -56,7 +58,19 @@ pub fn run() {
             commands::proxy_toggle,
             commands::proxy_test,
             commands::proxy_import_sources,
-            commands::proxy_import
+            commands::proxy_parse,
+            commands::proxy_import,
+            commands::prompts_get,
+            commands::prompts_save,
+            commands::skill_list,
+            commands::skill_read,
+            commands::skill_save,
+            commands::skill_remove,
+            commands::skill_toggle,
+            commands::skill_import_sources,
+            commands::skill_scan,
+            commands::skill_parse,
+            commands::skill_import
         ])
         .build(tauri::generate_context!())
         .expect("CloudMCP 启动失败")

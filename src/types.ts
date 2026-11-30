@@ -118,3 +118,25 @@ export interface ImportSource {
   skipped: string[];
   error: string | null;
 }
+
+export interface Skill {
+  name: string;
+  description: string;
+  enabled: boolean;
+  files: string[];
+}
+export interface SkillCandidate {
+  name: string;
+  description: string;
+  path: string;
+}
+export interface SkillSource {
+  source: string;
+  path: string;
+  skills: SkillCandidate[];
+}
+export type PromptMode = 'none' | 'codex' | 'pi';
+export interface PromptsOverview {
+  active: PromptMode;
+  modes: Array<{ mode: PromptMode; default: string; custom: string | null }>;
+}
