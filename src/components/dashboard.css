@@ -574,3 +574,53 @@
 .prompt-link { margin: 0 2px; color: hsl(var(--foreground)); text-decoration: underline; text-underline-offset: 2px; }
 .skill-files > li { padding: 7px 14px; }
 .skill-files > li + li { border-top: .5px solid var(--h1-line); }
+
+/* 服务状态：概览卡片 + 公网地址 + Cloudflare */
+.status-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 1000px) { .status-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.status-tile {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border: .5px solid var(--h1-line);
+  border-radius: 14px;
+  background: var(--card);
+  text-align: left;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .03);
+}
+button.status-tile { cursor: pointer; transition: border-color 140ms ease; }
+button.status-tile:hover { border-color: rgba(0, 0, 0, .18); }
+:root.dark button.status-tile:hover { border-color: rgba(255, 255, 255, .2); }
+.status-tile-label { display: flex; align-items: center; gap: 6px; color: hsl(var(--muted-foreground)); font-size: 12px; }
+.status-tile-value { font-size: 20px; font-weight: 600; letter-spacing: -.01em; line-height: 28px; }
+.status-tile-detail { color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 16px; }
+.status-card { display: flex; min-width: 0; flex-direction: column; gap: 10px; padding: 16px; }
+.status-card-head { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 12px; }
+.status-card-head h2 { font-size: 14px; font-weight: 600; }
+.status-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 2px;
+  padding-top: 12px;
+  border-top: .5px solid var(--h1-line);
+}
+.status-card .status-address { display: block; overflow: hidden; font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
+.status-info-row {
+  display: flex;
+  min-width: 0;
+  min-height: 40px;
+  align-items: center;
+  gap: 12px;
+  border-top: .5px solid var(--h1-line);
+  padding-top: 10px;
+}
+.status-card-head + .status-info-row { border-top: 0; padding-top: 0; }
+.status-info-label { width: 56px; flex: none; color: hsl(var(--muted-foreground)); font-size: 12.5px; }
+.status-info-value { display: flex; min-width: 0; flex: 1; align-items: center; gap: 8px; font-size: 13px; }
+.status-info-value code { font: 12.5px var(--font-code); }
+.status-info-row > :last-child:not(.status-info-value) { flex: none; }

@@ -137,7 +137,8 @@ export function App() {
         {loadError && <Alert variant="destructive" data-load-error>
           <AlertDescription className="select-text wrap-anywhere">{loadError}</AlertDescription>
         </Alert>}
-        {view.page === 'status' && <StatusPage data={data} busy={busy} action={action} />}
+        {view.page === 'status' && <StatusPage data={data} busy={busy} action={action} refresh={refresh}
+          onOpenSettings={() => setView({ page: 'settings' })} onOpenExecutions={() => setView({ page: 'executions' })} />}
         {view.page === 'mcp' && <McpPage />}
         {view.page === 'skills' && <SkillsPage />}
         {view.page === 'prompts' && <PromptsPage onOpenSettings={() => setView({ page: 'settings' })} />}
