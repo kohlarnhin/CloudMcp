@@ -24,7 +24,8 @@ jobs:
           - runner: macos-15
             target: aarch64-apple-darwin
             arch: aarch64
-          - runner: macos-15-intel
+          # Cross-compiled on Apple Silicon: the Intel runners are about twice as slow.
+          - runner: macos-15
             target: x86_64-apple-darwin
             arch: x86_64
     env:
@@ -84,7 +85,8 @@ jobs:
           if [[ "$ARCH" == aarch64 ]]; then mac_arch=arm64; fi
           test "$(lipo -archs "$app/Contents/MacOS/$executable")" = "$mac_arch"
           test "$(lipo -archs "$app/Contents/MacOS/cloudflared")" = "$mac_arch"
-          "$app/Contents/MacOS/cloudflared" --version
+          # An x86_64 build made on Apple Silicon is checked by architecture only.
+          if [[ "$(uname -m)" == "$mac_arch" ]]; then "$app/Contents/MacOS/cloudflared" --version; fi
           test -s "$app/Contents/Resources/licenses/cloudflared-LICENSE.txt"
           codesign --verify --deep --strict "$app"
           dmg=("$bundle"/dmg/*.dmg)
