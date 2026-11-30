@@ -101,27 +101,18 @@ pub fn command(
         ),
     ]);
     profile.push_str("(allow file-read* file-write* (subpath (param \"COMMAND_TMP\")))\n");
-    let toolchain = if store.config().codex_enabled {
-        None
-    } else {
-        Some(toolchain_access(&mut cmd, &mut profile))
-    };
+    // Every local agent choice gets the developer toolchain: remote callers commit and push with
+    // command_exec even when Codex or Pi does the implementation work.
+    let toolchain = toolchain_access(&mut cmd, &mut profile);
     cmd.args(["-p", &profile, "/bin/sh", "-c", command])
         .env_clear()
         .env("TMPDIR", temp.path())
         .env("LANG", "en_US.UTF-8")
         .current_dir(&scope.path);
-    match toolchain {
-        Some(toolchain) => {
-            cmd.env("HOME", &toolchain.home)
-                .env("PATH", &toolchain.path);
-            for (key, value) in toolchain.env {
-                cmd.env(key, value);
-            }
-        }
-        None => {
-            cmd.env("HOME", &scope.path).env("PATH", BASE_PATH);
-        }
+    cmd.env("HOME", &toolchain.home)
+        .env("PATH", &toolchain.path);
+    for (key, value) in toolchain.env {
+        cmd.env(key, value);
     }
     Ok((cmd, temp))
 }
@@ -244,6 +235,23 @@ fn toolchain_access(cmd: &mut Command, profile: &mut String) -> Toolchain {
         allow(cmd, profile, &dir, true);
     }
     allow(cmd, profile, Path::new("/private/tmp"), true);
+    // Keychain access for Git's osxkeychain helper, gh and other credential helpers: the login
+    // keychain files, the system keychains and MDS database the Security framework opens, the
+    // keychain search list in preferences, and the shared memory securityd uses for change notices.
+    allow(cmd, profile, &home.join("Library/Keychains"), true);
+    for path in [
+        "/Library/Keychains",
+        "/Library/Security",
+        "/Library/Preferences",
+        "/private/var/db/mds",
+        "/private/var/db/DetachedSignatures",
+    ] {
+        allow(cmd, profile, Path::new(path), false);
+    }
+    profile.push_str(
+        "(allow user-preference-read)\n\
+         (allow ipc-posix-shm-read-data ipc-posix-shm-write-data ipc-posix-shm-read-metadata (ipc-posix-name \"com.apple.AppleDatabaseChanged\"))\n",
+    );
     let mut env = Vec::new();
     for key in ["USER", "LOGNAME", "SHELL", "SSH_AUTH_SOCK"] {
         if let Ok(value) = std::env::var(key) {
@@ -298,7 +306,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn codex_disabled_commands_get_the_developer_toolchain() {
+    async fn commands_get_the_developer_toolchain_with_every_local_agent() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let workspace = root.join("workspace");
@@ -307,9 +315,11 @@ mod tests {
         store.add_scope(&workspace, Some("tool-test")).unwrap();
 
         let (cmd, _sandbox_temp) = command(&store, "tool-test", "true").unwrap();
+        let home = dirs::home_dir().unwrap();
         assert_eq!(
             env_of(&cmd, "HOME").unwrap(),
-            workspace.to_string_lossy().as_ref()
+            home.to_string_lossy().as_ref(),
+            "the Codex default keeps the toolchain too"
         );
 
         let mut settings = store.config();
@@ -321,7 +331,6 @@ mod tests {
             "/usr/bin/git --version && /usr/bin/git config --global --list >/dev/null && /usr/bin/git status --short >/dev/null 2>&1 || /usr/bin/git init --quiet",
         )
         .unwrap();
-        let home = dirs::home_dir().unwrap();
         assert_eq!(
             env_of(&cmd, "HOME").unwrap(),
             home.to_string_lossy().as_ref()
@@ -331,5 +340,55 @@ mod tests {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}");
         assert!(!stderr.contains("xcrun_db"), "{stderr}");
+    }
+
+    /// Stores a throwaway credential with Git's osxkeychain helper outside the sandbox and reads it
+    /// back inside. It writes to the default keychain, so it only runs when CLOUDMCP_KEYCHAIN_TEST
+    /// is set (CI prepares a temporary keychain for it).
+    #[tokio::test]
+    async fn git_reads_keychain_credentials_in_the_sandbox() {
+        if std::env::var_os("CLOUDMCP_KEYCHAIN_TEST").is_none() {
+            return;
+        }
+        let host = format!("cloudmcp-{}.invalid", uuid::Uuid::new_v4().simple());
+        let helper = |action: &str, input: String| {
+            let mut child = std::process::Command::new("/usr/bin/git")
+                .args(["credential-osxkeychain", action])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+        };
+        let entry =
+            format!("protocol=https\nhost={host}\nusername=ci\npassword=sandbox-secret\n\n");
+        helper("store", entry.clone());
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let store = Store::open(root.join("data")).unwrap();
+        store.add_scope(&workspace, Some("keychain-test")).unwrap();
+        let (mut cmd, _sandbox_temp) = command(
+            &store,
+            "keychain-test",
+            &format!("printf 'protocol=https\\nhost={host}\\n\\n' | /usr/bin/git credential-osxkeychain get"),
+        )
+        .unwrap();
+        let output = cmd.output().await.unwrap();
+        helper("erase", entry);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("password=sandbox-secret"),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

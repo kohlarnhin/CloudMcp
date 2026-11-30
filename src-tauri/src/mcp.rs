@@ -151,7 +151,7 @@ const COMMAND_EXEC_DIRECT: &str = "Start a durably recorded shell command in an 
 #[tool_router]
 impl Gateway {
     #[tool(
-        description = "Start a durably recorded shell command in an authorized directory, identified by workspace name. Uses the macOS system sandbox; HOME is the workspace. Execution timeout defaults to the local setting (1 hour), up to 86400 seconds. wait_seconds only controls this response (0–10 seconds); a running process continues independently of HTTP and remote-agent disconnection. Reuse request_id on retries. Returns run_id, status and bounded output. Query execution_list/get/output to take over from another agent. Use codex_exec for persistent full-access Codex sessions."
+        description = "Start a durably recorded shell command in an authorized directory, identified by workspace name. Uses the macOS system sandbox with the developer toolchain: HOME is the user's real home with Git/SSH config and keychain credentials, cargo, pnpm/npm and Xcode command line tools, while writes stay limited to authorized directories, toolchain caches and temp directories; use it for builds, tests, commits and pushes. Execution timeout defaults to the local setting (1 hour), up to 86400 seconds. wait_seconds only controls this response (0–10 seconds); a running process continues independently of HTTP and remote-agent disconnection. Reuse request_id on retries. Returns run_id, status and bounded output. Query execution_list/get/output to take over from another agent. Use codex_exec for persistent full-access Codex sessions."
     )]
     async fn command_exec(
         &self,
