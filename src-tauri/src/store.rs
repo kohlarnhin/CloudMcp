@@ -37,18 +37,34 @@ pub struct Settings {
     pub public_url: String,
     pub result_chars: usize,
     pub command_timeout_seconds: u64,
-    /// Local agent remote callers can delegate to: "none", "codex" or "pi".
-    /// Older settings only stored codex_enabled; Store::open derives this from it.
+    /// Start the MCP service and connect the tunnel when the app opens.
+    pub auto_start: bool,
+    /// Default delegation for remote callers: "none", "codex" or "pi". A default other than
+    /// "none" must also be enabled below. Older settings only stored codex_enabled; Store::open
+    /// derives this from it.
     pub local_agent: String,
-    /// Mirrors local_agent == "codex". When false, Codex tools and delegation guidance are not
-    /// offered to remote agents and command_exec gets the developer toolchain.
+    /// Whether codex_exec is offered at all. When enabled but not the default, remote agents
+    /// use it only when the user explicitly asks for Codex.
     pub codex_enabled: bool,
     pub codex_path: String,
+    /// Ask the calling agent to have Codex review its finished changes (delegation=review)
+    /// before committing. Needs codex_enabled.
+    pub codex_review: bool,
+    /// Whether pi_exec is offered at all; same rules as codex_enabled.
+    pub pi_enabled: bool,
     pub pi_path: String,
 }
 impl Settings {
-    pub fn pi_enabled(&self) -> bool {
-        self.local_agent == "pi"
+    /// Agents that are enabled but not the default: offered only on explicit request.
+    pub fn on_request(&self) -> Vec<&'static str> {
+        let mut agents = Vec::new();
+        if self.codex_enabled && self.local_agent != "codex" {
+            agents.push("codex");
+        }
+        if self.pi_enabled && self.local_agent != "pi" {
+            agents.push("pi");
+        }
+        agents
     }
 }
 impl Default for Settings {
@@ -61,12 +77,46 @@ impl Default for Settings {
             public_url: String::new(),
             result_chars: 6000,
             command_timeout_seconds: 3600,
-            local_agent: "codex".into(),
-            codex_enabled: true,
+            auto_start: false,
+            local_agent: "none".into(),
+            codex_enabled: false,
             codex_path: find_binary("codex"),
+            codex_review: false,
+            pi_enabled: false,
             pi_path: find_binary("pi"),
         }
     }
+}
+/// The delegation part of Settings, saved on its own from the delegation page.
+#[derive(Deserialize)]
+pub struct AgentSettings {
+    pub local_agent: String,
+    pub codex_enabled: bool,
+    pub codex_path: String,
+    pub codex_review: bool,
+    pub pi_enabled: bool,
+    pub pi_path: String,
+}
+fn validate_agents(s: &Settings) -> AppResult<()> {
+    if !matches!(s.local_agent.as_str(), "none" | "codex" | "pi") {
+        return Err("未知的本机委派方式".into());
+    }
+    if s.local_agent == "codex" && !s.codex_enabled {
+        return Err("请先启用 Codex，再设为默认委派".into());
+    }
+    if s.local_agent == "pi" && !s.pi_enabled {
+        return Err("请先启用 Pi，再设为默认委派".into());
+    }
+    if s.codex_review && !s.codex_enabled {
+        return Err("请先启用 Codex，再打开完成后审查".into());
+    }
+    if s.codex_enabled && s.codex_path.trim().is_empty() {
+        return Err("Codex 可执行文件路径不能为空".into());
+    }
+    if s.pi_enabled && s.pi_path.trim().is_empty() {
+        return Err("Pi 可执行文件路径不能为空".into());
+    }
+    Ok(())
 }
 pub fn find_binary(name: &str) -> String {
     let paths = std::env::var_os("PATH").unwrap_or_default();
@@ -148,12 +198,24 @@ impl Store {
                     let codex = stored["codex_enabled"].as_bool().unwrap_or(true);
                     stored["local_agent"] = Value::from(if codex { "codex" } else { "none" });
                 }
+                // Before 0.2.0 the single choice also decided which agent was available.
+                if stored.get("pi_enabled").is_none() {
+                    let agent = stored["local_agent"].as_str().unwrap_or("none").to_owned();
+                    stored["codex_enabled"] = Value::from(agent == "codex");
+                    stored["pi_enabled"] = Value::from(agent == "pi");
+                }
                 serde_json::from_value(stored)
             })
             .transpose()
             .map_err(err)?
             .unwrap_or_default();
-        settings.codex_enabled = settings.local_agent == "codex";
+        if !matches!(settings.local_agent.as_str(), "none" | "codex" | "pi")
+            || (settings.local_agent == "codex" && !settings.codex_enabled)
+            || (settings.local_agent == "pi" && !settings.pi_enabled)
+        {
+            settings.local_agent = "none".into();
+        }
+        settings.codex_review &= settings.codex_enabled;
         let token: String = db
             .query_row("SELECT value FROM settings WHERE key='token'", [], |r| {
                 r.get(0)
@@ -195,23 +257,35 @@ impl Store {
         if !(1..=86400).contains(&s.command_timeout_seconds) {
             return Err("命令执行时限应为 1–86400 秒".into());
         }
-        let mut s = s;
-        if !matches!(s.local_agent.as_str(), "none" | "codex" | "pi") {
-            return Err("未知的本机委派方式".into());
-        }
-        s.codex_enabled = s.local_agent == "codex";
-        if s.codex_enabled && s.codex_path.trim().is_empty() {
-            return Err("Codex 可执行文件路径不能为空".into());
-        }
-        if s.pi_enabled() && s.pi_path.trim().is_empty() {
-            return Err("Pi 可执行文件路径不能为空".into());
-        }
+        validate_agents(&s)?;
         if !matches!(s.tunnel_mode.as_str(), "quick" | "named") {
             return Err("未知隧道模式".into());
         }
         if self.live.lock().unwrap().server.is_some() {
             return Err("请先停止连接，再修改设置".into());
         }
+        self.persist(s)
+    }
+    /// Delegation can change while the service runs: each remote session reads it when it
+    /// connects, so the change applies to new sessions.
+    pub fn save_agents(&self, agents: AgentSettings) -> AppResult<()> {
+        let mut s = self.config();
+        s.local_agent = agents.local_agent;
+        s.codex_enabled = agents.codex_enabled;
+        s.codex_path = agents.codex_path;
+        s.codex_review = agents.codex_review;
+        s.pi_enabled = agents.pi_enabled;
+        s.pi_path = agents.pi_path;
+        validate_agents(&s)?;
+        self.persist(s)
+    }
+    /// Can change while the service runs; it only matters the next time the app opens.
+    pub fn save_auto_start(&self, enabled: bool) -> AppResult<()> {
+        let mut s = self.config();
+        s.auto_start = enabled;
+        self.persist(s)
+    }
+    fn persist(&self, s: Settings) -> AppResult<()> {
         self.db
             .lock()
             .unwrap()
@@ -401,7 +475,8 @@ mod settings_tests {
         let dir = temp.path().join("data");
         {
             let store = Store::open(dir.clone()).unwrap();
-            assert_eq!(store.config().local_agent, "codex");
+            assert_eq!(store.config().local_agent, "none");
+            assert!(!store.config().codex_enabled && !store.config().pi_enabled);
             store
                 .db
                 .lock()
@@ -415,14 +490,74 @@ mod settings_tests {
         let store = Store::open(dir).unwrap();
         let settings = store.config();
         assert_eq!(settings.local_agent, "none");
-        assert!(!settings.codex_enabled && !settings.pi_enabled());
+        assert!(!settings.codex_enabled && !settings.pi_enabled);
 
         let mut changed = settings.clone();
         changed.local_agent = "elsewhere".into();
         assert!(store.save_settings(changed).is_err());
+        let mut changed = settings.clone();
+        changed.local_agent = "codex".into();
+        assert!(
+            store.save_settings(changed).is_err(),
+            "a default must be enabled first"
+        );
         let mut changed = settings;
+        changed.codex_enabled = true;
         changed.local_agent = "codex".into();
         store.save_settings(changed).unwrap();
         assert!(store.config().codex_enabled);
+        assert!(store.config().on_request().is_empty());
+    }
+
+    #[test]
+    fn the_old_single_choice_enables_only_that_agent() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("data");
+        {
+            let store = Store::open(dir.clone()).unwrap();
+            store
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO settings VALUES ('settings', ?)",
+                    [r#"{"port":8787,"local_agent":"pi","codex_enabled":false,"pi_path":"pi"}"#],
+                )
+                .unwrap();
+        }
+        let store = Store::open(dir).unwrap();
+        let mut settings = store.config();
+        assert_eq!(settings.local_agent, "pi");
+        assert!(settings.pi_enabled && !settings.codex_enabled);
+
+        settings.codex_enabled = true;
+        settings.codex_path = "codex".into();
+        settings.local_agent = "none".into();
+        store.save_settings(settings).unwrap();
+        assert_eq!(store.config().on_request(), ["codex", "pi"]);
+    }
+
+    #[test]
+    fn delegation_can_change_while_the_service_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("data")).unwrap();
+        store.live.lock().unwrap().server = Some(Default::default());
+        assert!(store.save_settings(store.config()).is_err());
+        let agents = |local_agent: &str, codex_enabled: bool| super::AgentSettings {
+            local_agent: local_agent.into(),
+            codex_enabled,
+            codex_path: "codex".into(),
+            codex_review: codex_enabled,
+            pi_enabled: false,
+            pi_path: "pi".into(),
+        };
+        assert!(store.save_agents(agents("codex", false)).is_err());
+        store.save_agents(agents("codex", true)).unwrap();
+        let settings = store.config();
+        assert!(settings.codex_enabled && settings.codex_review);
+        assert_eq!(settings.local_agent, "codex");
+        assert_eq!(settings.port, 8787);
+        store.save_auto_start(true).unwrap();
+        assert!(store.config().auto_start && store.config().codex_review);
     }
 }

@@ -22,6 +22,18 @@ use tauri::Manager;
 pub use headless::run as run_headless;
 pub use worker::run as run_execution_worker;
 
+/// Opens the service and the tunnel the way the status page buttons would; a failure shows on
+/// the status page as the tunnel error, and the user can retry from there.
+async fn auto_start(store: Arc<Store>) {
+    let result = match server::start(store.clone()).await {
+        Ok(()) => tunnel::start(store.clone()).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = result {
+        store.live.lock().unwrap().tunnel_error = Some(format!("自动启动失败：{e}"));
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -30,6 +42,9 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let state = Store::open(app.path().app_data_dir()?).map_err(std::io::Error::other)?;
+            if state.config().auto_start {
+                tauri::async_runtime::spawn(auto_start(state.clone()));
+            }
             app.manage(state);
             Ok(())
         })
@@ -41,6 +56,8 @@ pub fn run() {
             commands::execution_detail,
             commands::cancel_execution,
             commands::save_settings,
+            commands::save_agents,
+            commands::save_auto_start,
             commands::start_server,
             commands::stop_server,
             commands::start_tunnel,

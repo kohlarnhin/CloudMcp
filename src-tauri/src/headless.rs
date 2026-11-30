@@ -13,8 +13,10 @@ struct Config {
     command_timeout_seconds: Option<u64>,
     codex_path: Option<String>,
     codex_enabled: Option<bool>,
-    /// none, codex or pi.
+    /// Default delegation: none, codex or pi. Naming an agent here also enables it.
     local_agent: Option<String>,
+    pi_enabled: Option<bool>,
+    codex_review: Option<bool>,
     pi_path: Option<String>,
     #[serde(default)]
     directories: Vec<Directory>,
@@ -51,6 +53,8 @@ pub fn run(path: &str) -> AppResult<()> {
         || config.codex_path.is_some()
         || config.codex_enabled.is_some()
         || config.local_agent.is_some()
+        || config.pi_enabled.is_some()
+        || config.codex_review.is_some()
         || config.pi_path.is_some()
     {
         let mut settings = store.config();
@@ -61,9 +65,27 @@ pub fn run(path: &str) -> AppResult<()> {
             settings.command_timeout_seconds = timeout;
         }
         if let Some(enabled) = config.codex_enabled {
-            settings.local_agent = if enabled { "codex" } else { "none" }.into();
+            settings.codex_enabled = enabled;
+            settings.codex_review &= enabled;
+            if !enabled && settings.local_agent == "codex" {
+                settings.local_agent = "none".into();
+            }
+        }
+        if let Some(enabled) = config.pi_enabled {
+            settings.pi_enabled = enabled;
+            if !enabled && settings.local_agent == "pi" {
+                settings.local_agent = "none".into();
+            }
+        }
+        if let Some(review) = config.codex_review {
+            settings.codex_review = review;
         }
         if let Some(agent) = config.local_agent {
+            match agent.as_str() {
+                "codex" => settings.codex_enabled = true,
+                "pi" => settings.pi_enabled = true,
+                _ => {}
+            }
             settings.local_agent = agent;
         }
         if let Some(path) = config.pi_path {

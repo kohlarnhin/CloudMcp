@@ -63,6 +63,17 @@ pub fn save_settings(state: State<'_, Arc<Store>>, settings: Settings) -> AppRes
     state.save_settings(settings)
 }
 #[tauri::command]
+pub fn save_agents(
+    state: State<'_, Arc<Store>>,
+    agents: crate::store::AgentSettings,
+) -> AppResult<()> {
+    state.save_agents(agents)
+}
+#[tauri::command]
+pub fn save_auto_start(state: State<'_, Arc<Store>>, enabled: bool) -> AppResult<()> {
+    state.save_auto_start(enabled)
+}
+#[tauri::command]
 pub async fn start_server(state: State<'_, Arc<Store>>) -> AppResult<()> {
     server::start(state.inner().clone()).await
 }
@@ -94,7 +105,7 @@ pub async fn dependencies(state: State<'_, Arc<Store>>) -> AppResult<Value> {
     if config.codex_enabled {
         checks.push(("codex", PathBuf::from(&config.codex_path)));
     }
-    if config.pi_enabled() {
+    if config.pi_enabled {
         checks.push(("pi", PathBuf::from(&config.pi_path)));
     }
     for (name, path) in checks {
@@ -199,12 +210,8 @@ pub fn prompts_get(state: State<'_, Arc<Store>>) -> Value {
     prompts::overview(&state)
 }
 #[tauri::command]
-pub fn prompts_save(
-    state: State<'_, Arc<Store>>,
-    mode: String,
-    text: Option<String>,
-) -> AppResult<()> {
-    prompts::save(&state, &mode, text)
+pub fn prompts_save(state: State<'_, Arc<Store>>, text: Option<String>) -> AppResult<()> {
+    prompts::save(&state, text)
 }
 #[tauri::command]
 pub fn skill_list(state: State<'_, Arc<Store>>) -> AppResult<Value> {

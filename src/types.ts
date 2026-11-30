@@ -13,9 +13,12 @@ export interface Settings {
   public_url: string;
   result_chars: number;
   command_timeout_seconds: number;
+  auto_start: boolean;
   local_agent: 'none' | 'codex' | 'pi';
   codex_enabled: boolean;
   codex_path: string;
+  codex_review: boolean;
+  pi_enabled: boolean;
   pi_path: string;
 }
 
@@ -135,8 +138,9 @@ export interface SkillSource {
   path: string;
   skills: SkillCandidate[];
 }
-export type PromptMode = 'none' | 'codex' | 'pi';
 export interface PromptsOverview {
-  active: PromptMode;
-  modes: Array<{ mode: PromptMode; default: string; custom: string | null }>;
+  default: string;
+  custom: string | null;
+  /** Written by CloudMCP from the Agent settings and sent after the prompt. */
+  appendix: string;
 }

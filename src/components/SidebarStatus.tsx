@@ -2,7 +2,7 @@ import { tunnelTone } from '../lib/connection';
 import { runningCount } from '../lib/executions';
 import type { Snapshot } from '../types';
 
-const agentLabels = { none: '调用方直连', codex: 'Codex 委派', pi: 'Pi 委派' } as const;
+const agentLabels = { none: '直接执行', codex: '默认 Codex', pi: '默认 Pi' } as const;
 
 function overview(data: Snapshot) {
   if (!data.server_running) return { tone: undefined, title: '离线', detail: '本机服务未启动' };

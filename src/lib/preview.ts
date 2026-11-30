@@ -130,9 +130,12 @@ const snapshot: Snapshot = {
     public_url: publicUrl,
     result_chars: 6000,
     command_timeout_seconds: 3600,
+    auto_start: false,
     local_agent: 'codex',
     codex_enabled: true,
     codex_path: 'codex',
+    codex_review: false,
+    pi_enabled: true,
     pi_path: 'pi',
   },
   scopes,
@@ -177,12 +180,20 @@ const previewSkills: Array<{ name: string; description: string; enabled: boolean
   { name: 'webapp-testing', description: 'Use Playwright to screenshot and verify local web apps, including very long descriptions that should be clamped to two lines in the list instead of pushing the layout sideways.', enabled: false, files: ['scripts/with_server.py'],
     content: '---\nname: webapp-testing\ndescription: Playwright testing.\n---\n' },
 ];
-const previewPrompts: Record<string, string | null> = { none: null, codex: null, pi: null };
-const previewDefaults: Record<string, string> = {
-  none: 'CloudMCP exposes local filesystem tools and persistent background commands to remote agents. Codex delegation is turned off on this machine: there is no codex_exec, and you, the calling agent, read, edit, build, test, commit and release directly. Start with workspace_list and use the authorized directory NAME as workspace. Prefer fs_edit when modifying existing files; read with fs_read line mode to locate the text first, and fs_search to find code. command_exec runs with the developer toolchain…',
-  codex: 'CloudMCP exposes local filesystem tools and persistent background executions to remote agents. Start with workspace_list and use the authorized directory NAME as workspace. codex_exec uses local Codex credentials…',
-  pi: 'CloudMCP exposes local filesystem tools, persistent background commands and the local Pi coding agent to remote agents. Delegate implementation work to Pi with pi_exec…',
-};
+let previewPrompt: string | null = null;
+const previewDefault = 'CloudMCP exposes local filesystem tools and persistent background commands to remote agents. Start with workspace_list and use the authorized directory NAME as workspace. Prefer fs_edit when modifying existing files; read with fs_read line mode to locate the text first, and fs_search to find code. command_exec runs with the developer toolchain…';
+function previewAppendix() {
+  const s = snapshot.settings;
+  const parts = [{ none: 'Default delegation: none. Read, edit, build, test, commit and release yourself with the fs_* tools and command_exec.',
+    codex: 'Default delegation: Codex. Hand implementation work to codex_exec with delegation=implement, then verify and accept it yourself.',
+    pi: 'Default delegation: Pi. Hand implementation work to pi_exec, then verify and accept it yourself.' }[s.local_agent]];
+  const others = [s.codex_enabled && s.local_agent !== 'codex' && 'Codex', s.pi_enabled && s.local_agent !== 'pi' && 'Pi'].filter(Boolean);
+  if (others.length) parts.push(`${others.join(' and ')} ${others.length > 1 ? 'are' : 'is'} supported but not the default: use it only when the user explicitly asks for it.`);
+  if (s.codex_enabled) parts.push('Codex: the local Codex agent is available through codex_exec…');
+  if (s.pi_enabled) parts.push('Pi: the local Pi agent is available through pi_exec…');
+  if (s.codex_enabled && s.codex_review) parts.push('Review: the user wants Codex to review finished work…');
+  return parts.join('\n\n');
+}
 const frontName = (text: string) => /^---[\s\S]*?^name:\s*(.+)$/m.exec(text)?.[1]?.trim().replace(/^["']|["']$/g, '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-') ?? '';
 const frontDescription = (text: string) => /^description:\s*(.+)$/m.exec(text)?.[1]?.trim() ?? '';
 
@@ -192,7 +203,12 @@ export function previewNative(command: string, args?: Record<string, unknown>) {
       return { ...snapshot, settings: { ...snapshot.settings }, cloudflare: { ...snapshot.cloudflare } };
     case 'save_settings':
       Object.assign(snapshot.settings, args?.settings);
-      snapshot.settings.codex_enabled = snapshot.settings.local_agent === 'codex';
+      return null;
+    case 'save_auto_start':
+      snapshot.settings.auto_start = Boolean(args?.enabled);
+      return null;
+    case 'save_agents':
+      Object.assign(snapshot.settings, args?.agents);
       return null;
     case 'stop_server':
       Object.assign(snapshot, { server_running: false, tunnel_running: false, public_url: null });
@@ -257,10 +273,10 @@ export function previewNative(command: string, args?: Record<string, unknown>) {
       return added;
     }
     case 'prompts_get':
-      return { active: snapshot.settings.local_agent, modes: (['none', 'codex', 'pi'] as const).map(mode => ({ mode, default: previewDefaults[mode], custom: previewPrompts[mode] })) };
+      return { default: previewDefault, custom: previewPrompt, appendix: previewAppendix() };
     case 'prompts_save': {
       const text = (args?.text as string | null)?.trim() || null;
-      previewPrompts[String(args?.mode)] = text && text !== previewDefaults[String(args?.mode)] ? text : null;
+      previewPrompt = text && text !== previewDefault ? text : null;
       return null;
     }
     case 'proxy_list':

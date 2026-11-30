@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
-import { Activity, BookOpen, FolderKey, Info, ListChecks, MessageSquareText, Plug, SlidersHorizontal, Stethoscope, type LucideIcon } from 'lucide-react';
+import { Activity, BookOpen, FolderKey, Info, ListChecks, Bot, Plug, SlidersHorizontal, Stethoscope, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { AboutPage } from './components/AboutPage';
 import { UpdateDialog } from './components/AppUpdateRow';
@@ -44,7 +44,7 @@ const navGroups: Array<{ label: string; items: NavItem[] }> = [
       { id: 'directories', label: '授权目录', icon: FolderKey },
       { id: 'mcp', label: 'MCP 转发', icon: Plug },
       { id: 'skills', label: 'Skill', icon: BookOpen },
-      { id: 'prompts', label: '提示词', icon: MessageSquareText },
+      { id: 'prompts', label: 'Agent', icon: Bot },
     ],
   },
   {
@@ -142,13 +142,13 @@ export function App() {
           onOpenSettings={() => setView({ page: 'settings' })} onOpenExecutions={() => setView({ page: 'executions' })} />}
         {view.page === 'mcp' && <McpPage />}
         {view.page === 'skills' && <SkillsPage />}
-        {view.page === 'prompts' && <PromptsPage onOpenSettings={() => setView({ page: 'settings' })} />}
+        {view.page === 'prompts' && <PromptsPage data={data} refresh={refresh} />}
         {view.page === 'directories' && <DirectoriesPage data={data} action={action} onAdd={() => { void addDirectory(); }} />}
         {view.page === 'executions' && <>
           <header className="dash-page-heading">
             <div>
               <h1>执行记录</h1>
-              <p className="dash-page-description">本机最近 50 条命令{data.settings.local_agent === 'codex' ? '与 Codex 会话' : data.settings.local_agent === 'pi' ? '与 Pi 会话' : ''}，远端断开后仍持续记录。</p>
+              <p className="dash-page-description">本机最近 50 条命令{data.settings.codex_enabled && data.settings.pi_enabled ? '与 Codex、Pi 会话' : data.settings.codex_enabled ? '与 Codex 会话' : data.settings.pi_enabled ? '与 Pi 会话' : ''}，远端断开后仍持续记录。</p>
             </div>
           </header>
           <ExecutionTable executions={data.executions} onOpen={run => openExecution(run, 'executions')} />

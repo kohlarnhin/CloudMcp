@@ -450,7 +450,10 @@ pub async fn command(store: Arc<Store>, p: CommandArgs) -> AppResult<Value> {
 }
 pub async fn codex(store: Arc<Store>, p: CodexArgs) -> AppResult<Value> {
     if !store.config().codex_enabled {
-        return Err("本机已关闭 Codex 委派；请直接使用 fs_* 与 command_exec 完成".into());
+        return Err(
+            "本机未启用 Codex；请直接使用 fs_* 与 command_exec，或在 CloudMCP 设置中勾选 Codex"
+                .into(),
+        );
     }
     if p.prompt.trim().is_empty() || p.prompt.len() > 65536 || p.acceptance_criteria.len() > 16000 {
         return Err("Codex 要求不能为空，最多 64 KiB；验收条件最多 16 KiB".into());
@@ -487,8 +490,8 @@ fn valid_pi_session(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 pub async fn pi(store: Arc<Store>, p: PiArgs) -> AppResult<Value> {
-    if !store.config().pi_enabled() {
-        return Err("本机未启用 Pi 委派；请在 CloudMCP 设置中选择 Pi".into());
+    if !store.config().pi_enabled {
+        return Err("本机未启用 Pi；请在 CloudMCP 设置中勾选 Pi".into());
     }
     if p.prompt.trim().is_empty() || p.prompt.len() > 65536 || p.acceptance_criteria.len() > 16000 {
         return Err("Pi 要求不能为空，最多 64 KiB；验收条件最多 16 KiB".into());

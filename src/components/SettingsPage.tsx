@@ -1,5 +1,5 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
-import { Check, Loader2, LockKeyhole, ShieldAlert, TerminalSquare } from 'lucide-react';
+import { Check, Loader2, LockKeyhole, ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import type { AppearanceController } from '../hooks/useAppearance';
 import { appearances } from '../lib/appearance';
@@ -12,22 +12,13 @@ import { RotateTokenDialog } from './RotateTokenDialog';
 import { Alert, AlertDescription } from './ui/alert';
 import { Input } from './ui/input';
 import { SegmentedControl } from './ui/segmented-control';
+import { Switch } from './ui/switch';
 
+const pathInput = 'w-1/2 max-w-[270px] shrink-0 font-mono text-xs';
 const tunnelModes = [
   { value: 'quick', label: '临时隧道' },
   { value: 'named', label: '固定隧道' },
 ] as const;
-const localAgents = [
-  { value: 'none', label: '不委派' },
-  { value: 'codex', label: 'Codex' },
-  { value: 'pi', label: 'Pi' },
-] as const;
-const agentHelp: Record<Settings['local_agent'], string> = {
-  none: '不提供本机 Agent，由调用方直接用文件与命令工具完成开发。',
-  codex: '提供 codex_exec、codex_portal 与 codex-delegate 委派说明，由本机 Codex 实施。',
-  pi: '提供 pi_exec，由本机 Pi 用自己的模型、MCP 与 codemode 实施；调用方负责验收。',
-};
-const pathInput = 'w-1/2 max-w-[270px] shrink-0 font-mono text-xs';
 
 function SettingsSection({ id, title, children }: { id: string; title: string; children: ReactNode }) {
   return <section className="dash-section" aria-labelledby={id} data-settings-section={id}>
@@ -66,6 +57,19 @@ export function SettingsPage({ data, refresh, appearance }: {
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) => {
     setDraft(current => ({ ...current, [key]: value }));
   };
+  const [autoSaving, setAutoSaving] = useState(false);
+  const saveAutoStart = async (enabled: boolean) => {
+    setAutoSaving(true);
+    try {
+      await native('save_auto_start', { enabled });
+      await refresh();
+      toast.success(enabled ? '下次打开时自动启动服务并连接隧道' : '已关闭自动启动');
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setAutoSaving(false);
+    }
+  };
   const saveDraft = async () => {
     if (!dirty) return;
     await native('save_settings', { settings });
@@ -91,7 +95,7 @@ export function SettingsPage({ data, refresh, appearance }: {
     <header className="dash-page-heading">
       <div>
         <h1>设置</h1>
-        <p className="dash-page-description">连接、执行方式与外观。修改需在服务停止时保存。</p>
+        <p className="dash-page-description">连接、执行与外观。修改需在服务停止时保存。</p>
       </div>
       <button type="submit" form="settings-form" className="h1-button h1-button-primary" disabled={locked || !dirty} data-save-settings>
         {saving ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Check size={13} aria-hidden="true" />}保存设置
@@ -142,37 +146,6 @@ export function SettingsPage({ data, refresh, appearance }: {
         </div>
       </SettingsSection>
 
-      <SettingsSection id="settings-agent" title="本机委派">
-        <fieldset disabled={locked} className="min-w-0">
-          <div className="h1-list-row">
-            <div className="min-w-0">
-              <p id="settings-local-agent" className="text-sm font-medium">委派给</p>
-              <p id="settings-local-agent-help" className="settings-help">{agentHelp[settings.local_agent]}</p>
-            </div>
-            <SegmentedControl labelledBy="settings-local-agent" value={settings.local_agent} options={localAgents} disabled={locked}
-              className="dash-segments" onChange={value => update('local_agent', value)} />
-          </div>
-          {settings.local_agent === 'codex' && <SettingsField id="codex-path" label="Codex 可执行文件" description="使用本机 Codex 的账号和配置。">
-            <Input id="codex-path" required value={settings.codex_path} title={settings.codex_path}
-              onChange={event => update('codex_path', event.target.value)} aria-describedby="codex-path-help" className={pathInput} />
-          </SettingsField>}
-          {settings.local_agent === 'pi' && <SettingsField id="pi-path" label="Pi 可执行文件" description="使用 ~/.pi 中的模型、密钥、MCP 与 codemode 配置。">
-            <Input id="pi-path" required value={settings.pi_path} title={settings.pi_path}
-              onChange={event => update('pi_path', event.target.value)} aria-describedby="pi-path-help" className={pathInput} />
-          </SettingsField>}
-          {settings.local_agent !== 'codex' && <div className="h1-list-row settings-toolchain" data-toolchain-note>
-            <TerminalSquare size={16} className="mt-0.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-medium">命令放开开发工具链</p>
-              <p className="settings-help">
-                command_exec 使用你的主目录，可用 git（含 SSH 与全局配置）、cargo / rustup、pnpm / npm / yarn / bun 与 Xcode 命令行工具；
-                写入仍限于授权目录、工具链缓存和临时目录。
-              </p>
-            </div>
-          </div>}
-        </fieldset>
-      </SettingsSection>
-
       <SettingsSection id="settings-execution" title="执行">
         <fieldset disabled={locked} className="min-w-0">
           <SettingsField id="command-timeout" label="默认执行时限（秒）" description="默认 3,600 秒，最多 86,400 秒。">
@@ -186,6 +159,17 @@ export function SettingsPage({ data, refresh, appearance }: {
         </fieldset>
       </SettingsSection>
     </form>
+
+    <SettingsSection id="settings-startup" title="启动">
+      <div className="h1-list-row">
+        <div className="min-w-0">
+          <p className="text-sm font-medium">打开时自动启动服务并连接隧道</p>
+          <p className="settings-help">打开 CloudMCP 后自动启动本机服务并连接隧道，失败会显示在服务状态页。</p>
+        </div>
+        <Switch checked={settings.auto_start} disabled={autoSaving} aria-label="打开时自动启动服务并连接隧道"
+          onCheckedChange={value => { void saveAutoStart(value); }} />
+      </div>
+    </SettingsSection>
 
     <SettingsSection id="settings-appearance" title="外观">
       <div className="h1-list-row">

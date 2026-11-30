@@ -38,9 +38,9 @@ function PortalEnvironment() {
   </div>;
 }
 
-function Environment({ agent }: { agent: 'none' | 'codex' | 'pi' }) {
-  const codexEnabled = agent === 'codex';
-  const dependencyNames = agent === 'none' ? ['cloudflared'] : ['cloudflared', agent];
+function Environment({ codexEnabled, piEnabled }: { codexEnabled: boolean; piEnabled: boolean }) {
+  const dependencyNames = ['cloudflared', ...(codexEnabled ? ['codex'] : []), ...(piEnabled ? ['pi'] : [])];
+  const agent = dependencyNames.join(',');
   const [dependencies, setDependencies] = useState<Dependency[] | null>(null);
   const [checking, setChecking] = useState(false);
   const check = useCallback(async () => {
@@ -111,6 +111,6 @@ export function DiagnosticsPage({ data, onOpenExecutions, onOpenExecution }: {
       <h2 className="h1-group-title dash-section-title" id="diagnostics-activity">最近访问</h2>
       <ActivityTable audit={data.audit.slice(0, recentLimit)} />
     </section>
-    <Environment agent={data.settings.local_agent} />
+    <Environment codexEnabled={data.settings.codex_enabled} piEnabled={data.settings.pi_enabled} />
   </>;
 }

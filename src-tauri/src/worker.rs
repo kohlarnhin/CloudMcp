@@ -654,6 +654,7 @@ mod pi_tests {
         store.add_scope(&workspace, Some("w")).unwrap();
         let mut settings = store.config();
         settings.local_agent = "pi".into();
+        settings.pi_enabled = true;
         settings.pi_path = "/nonexistent/pi".into();
         store.save_settings(settings).unwrap();
         let started = executions::pi(

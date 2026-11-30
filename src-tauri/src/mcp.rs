@@ -27,7 +27,7 @@ pub struct Gateway {
     proxied: Vec<String>,
     /// Enabled skills when this session started.
     skills: Vec<crate::skills::Skill>,
-    /// The instructions for the local delegation mode: the user's own or the default.
+    /// The prompt plus the part written from the Agent settings.
     instructions: String,
     tool_router: ToolRouter<Self>,
 }
@@ -36,7 +36,7 @@ impl Gateway {
         // Settings can only change while the server is stopped, so each session reads them once.
         let config = store.config();
         let codex_enabled = config.codex_enabled;
-        let pi_enabled = config.pi_enabled();
+        let pi_enabled = config.pi_enabled;
         let mut tool_router = Self::tool_router();
         if !pi_enabled {
             tool_router.remove_route("pi_exec");
@@ -56,11 +56,13 @@ impl Gateway {
                 tool_router.remove_route(name);
             }
         }
-        let instructions = crate::prompts::active(&store, &config.local_agent);
+        let instructions = crate::prompts::session(&store, &config);
         if !codex_enabled {
             for name in CODEX_TOOLS {
                 tool_router.remove_route(name);
             }
+        }
+        if config.local_agent != "codex" {
             if let Some(route) = tool_router.map.get_mut("command_exec") {
                 route.attr.description = Some(COMMAND_EXEC_DIRECT.into());
             }
@@ -165,7 +167,7 @@ struct SearchArgs {
     path: String,
     query: String,
 }
-const COMMAND_EXEC_DIRECT: &str = "Start a durably recorded shell command in an authorized directory, identified by workspace name. Codex delegation is off, so this is the build and delivery tool: the macOS sandbox keeps writes to authorized directories, toolchain caches and temp directories, while HOME is the user's real home with Git/SSH config, Rust (cargo, rustup), Node (pnpm, npm, yarn, bun) and Xcode command line tools available. Execution timeout defaults to the local setting (1 hour), up to 86400 seconds. wait_seconds only controls this response (0–10 seconds); a running process continues independently of HTTP and remote-agent disconnection; use execution_wait for long builds and tests. Reuse request_id on retries. Returns run_id, status and bounded output.";
+const COMMAND_EXEC_DIRECT: &str = "Start a durably recorded shell command in an authorized directory, identified by workspace name. Codex is not the default delegate, so this is the build and delivery tool: the macOS sandbox keeps writes to authorized directories, toolchain caches and temp directories, while HOME is the user's real home with Git/SSH config, Rust (cargo, rustup), Node (pnpm, npm, yarn, bun) and Xcode command line tools available. Execution timeout defaults to the local setting (1 hour), up to 86400 seconds. wait_seconds only controls this response (0–10 seconds); a running process continues independently of HTTP and remote-agent disconnection; use execution_wait for long builds and tests. Reuse request_id on retries. Returns run_id, status and bounded output.";
 
 #[tool_router]
 impl Gateway {
@@ -568,23 +570,11 @@ mod tests {
     fn codex_toggle_controls_tools_and_instructions() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open(temp.path().join("data")).unwrap();
-        let enabled = Gateway::new(store.clone());
-        assert!(enabled.tool_router.has_route("codex_exec"));
-        assert!(enabled.tool_router.has_route("codex_portal"));
-        assert!(enabled
-            .get_info()
-            .instructions
-            .unwrap()
-            .contains("codex-delegate"));
-
-        let mut settings = store.config();
-        settings.local_agent = "none".into();
-        settings.codex_path = String::new();
-        store.save_settings(settings).unwrap();
         let direct = Gateway::new(store.clone());
         for name in CODEX_TOOLS {
             assert!(!direct.tool_router.has_route(name));
         }
+        assert!(!direct.tool_router.has_route("pi_exec"));
         assert!(direct.tool_router.has_route("command_exec"));
         let names: Vec<_> = direct
             .tool_router
@@ -602,10 +592,36 @@ mod tests {
             .unwrap();
         assert!(!description.contains("codex_exec"));
         let instructions = direct.get_info().instructions.unwrap();
-        assert!(
-            !instructions.contains("codex_exec uses") && !instructions.contains("codex-delegate")
-        );
-        assert!(instructions.contains("calling agent"));
+        assert!(!instructions.contains("codex_exec"));
+        assert!(instructions.contains("Default delegation: none"));
+
+        let mut settings = store.config();
+        settings.codex_enabled = true;
+        settings.codex_path = "codex".into();
+        store.save_settings(settings.clone()).unwrap();
+        let on_request = Gateway::new(store.clone());
+        assert!(on_request.tool_router.has_route("codex_exec"));
+        let instructions = on_request.get_info().instructions.unwrap();
+        assert!(instructions.contains("Default delegation: none"));
+        assert!(instructions.contains("only when the user explicitly asks for Codex"));
+
+        settings.local_agent = "codex".into();
+        store.save_settings(settings).unwrap();
+        let delegated = Gateway::new(store.clone());
+        assert!(delegated.tool_router.has_route("codex_portal"));
+        let instructions = delegated.get_info().instructions.unwrap();
+        assert!(instructions.contains("Default delegation: Codex"));
+        assert!(!instructions.contains("explicitly asks for Codex"));
+        assert!(!instructions.contains("Review:"));
+
+        let mut settings = store.config();
+        settings.codex_review = true;
+        settings.local_agent = "none".into();
+        store.save_settings(settings.clone()).unwrap();
+        let reviewed = Gateway::new(store.clone()).get_info().instructions.unwrap();
+        assert!(reviewed.contains("Review:"));
+        settings.codex_enabled = false;
+        assert!(store.save_settings(settings).is_err(), "review needs Codex");
     }
 
     #[test]
@@ -614,6 +630,7 @@ mod tests {
         let store = Store::open(temp.path().join("data")).unwrap();
         assert!(!Gateway::new(store.clone()).tool_router.has_route("pi_exec"));
         let mut settings = store.config();
+        settings.pi_enabled = true;
         settings.local_agent = "pi".into();
         settings.pi_path = "pi".into();
         store.save_settings(settings).unwrap();

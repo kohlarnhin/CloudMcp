@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(
             env_of(&cmd, "HOME").unwrap(),
             home.to_string_lossy().as_ref(),
-            "the Codex default keeps the toolchain too"
+            "the default settings keep the toolchain"
         );
 
         let mut settings = store.config();
