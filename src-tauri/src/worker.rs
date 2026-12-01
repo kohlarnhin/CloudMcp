@@ -156,13 +156,6 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
         spawned_at = unix_seconds();
         let reason = match spawn_child(command, record.spec.kind) {
             Ok(child) => {
-                if record.spec.kind.agent() {
-                    // 实现与审查都以完整权限运行，启动后记录实际权限供 execution_get 显示。
-                    executions::change(&store, id, |r| {
-                        r.full_access = Some(true);
-                        Ok(())
-                    })?;
-                }
                 let outcome =
                     run_child(&store, &record, &run_dir, child, remote.is_some(), started).await?;
                 let Some(reason) = remote
@@ -189,9 +182,9 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
     let mut interrupt_error: Option<String> = None;
     #[cfg(unix)]
     if let Some(thread) = remote.as_ref().filter(|_| {
-        use std::os::unix::process::ExitStatusExt;
-        // CLI 收到 SIGINT 后会自行中断回合并正常退出；只有被信号结束（如 3 秒后 SIGKILL）时才补发中断。
-        matches!(forced, Some(Status::Cancelled | Status::TimedOut)) && exit.signal().is_some()
+        // CLI 的退出码无法确认 daemon 中的回合已停止（如连接先断开），取消或超时后一律查询；
+        // 已由 CLI 自行中断的回合不再是 inProgress，不会重复中断。
+        matches!(forced, Some(Status::Cancelled | Status::TimedOut))
     }) {
         // 结束 CLI 只断开客户端，daemon 中的回合需另行中断；只中断本次 CLI 运行期间开始的回合。
         let socket = thread.address.trim_start_matches("unix://");
@@ -372,6 +365,10 @@ async fn run_child(
     let _guard = ProcessGuard(pid);
     executions::change(store, id, |r| {
         r.status = Status::Running;
+        if record.spec.kind.agent() {
+            // 实现与审查都以完整权限运行；与 PID 同一事务登记，失败时守卫已能清理进程组。
+            r.full_access = Some(true);
+        }
         r.child_pid = pid;
         r.child_identity = pid.and_then(process_identity);
         r.heartbeat_at = now();
