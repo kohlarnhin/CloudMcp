@@ -123,6 +123,7 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
     let mut spawned_at = 0;
     let ChildOutcome {
         exit,
+        exited_at,
         forced,
         out_state,
         err_state,
@@ -187,11 +188,12 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
         matches!(forced, Some(Status::Cancelled | Status::TimedOut))
     }) {
         // 结束 CLI 只断开客户端，daemon 中的回合需另行中断；只中断本次 CLI 运行期间开始的回合。
+        // CLI 自己发 turn/start，拿不到 turnId；窗口上界取 CLI 退出时刻，避免误中断之后其他客户端开始的回合。
         let socket = thread.address.trim_start_matches("unix://");
         if let Err(reason) = crate::codex_remote::interrupt_running_turns(
             Path::new(socket),
             &thread.session_id,
-            spawned_at.saturating_sub(1)..=unix_seconds(),
+            spawned_at.saturating_sub(1)..=exited_at,
         )
         .await
         {
@@ -304,6 +306,8 @@ fn cancel_before_spawn(store: &Store, id: &str) -> AppResult<()> {
 
 struct ChildOutcome {
     exit: ExitStatus,
+    /// CLI 退出（或被结束）时的 Unix 秒，作为补查 daemon 回合的窗口上界。
+    exited_at: i64,
     forced: Option<Status>,
     out_state: Arc<Mutex<Capture>>,
     err_state: Arc<Mutex<Capture>>,
@@ -436,6 +440,7 @@ async fn run_child(
             }
         }
     };
+    let exited_at = unix_seconds();
     shell::terminate(pid);
     tokio::time::sleep(Duration::from_millis(150)).await;
     force_group(pid);
@@ -470,6 +475,7 @@ async fn run_child(
     }
     Ok(ChildOutcome {
         exit,
+        exited_at,
         forced,
         out_state,
         err_state,
@@ -1137,6 +1143,7 @@ esac
     fn codex_remote_startup_failure_can_retry_until_events_are_emitted() {
         let mut outcome = ChildOutcome {
             exit: ExitStatus::from_raw(1 << 8),
+            exited_at: 0,
             forced: None,
             out_state: Arc::new(Mutex::new(Capture::default())),
             err_state: Arc::new(Mutex::new(Capture {
