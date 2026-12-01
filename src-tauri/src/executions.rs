@@ -377,7 +377,7 @@ pub fn list(store: &Store, p: ListArgs) -> AppResult<Value> {
     )
 }
 pub fn recent(store: &Store) -> AppResult<Vec<Value>> {
-    let scopes = store.scopes()?;
+    let scopes = store.all_scopes()?;
     records(store, None, None, 0, 50)?
         .into_iter()
         .filter_map(|r| {

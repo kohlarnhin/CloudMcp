@@ -53,6 +53,11 @@ pub struct Settings {
     /// Whether pi_exec is offered at all; same rules as codex_enabled.
     pub pi_enabled: bool,
     pub pi_path: String,
+    /// Open the whole disk ("/") as one workspace named `disk` instead of the listed directories.
+    /// The listed directories are kept and come back when this is turned off.
+    pub disk_mode: bool,
+    /// Absolute directories hidden from the disk workspace. CloudMCP's data directory is always hidden.
+    pub disk_excludes: Vec<String>,
 }
 impl Settings {
     /// Agents that are enabled but not the default: offered only on explicit request.
@@ -84,6 +89,8 @@ impl Default for Settings {
             codex_review: false,
             pi_enabled: false,
             pi_path: find_binary("pi"),
+            disk_mode: false,
+            disk_excludes: Vec::new(),
         }
     }
 }
@@ -235,7 +242,7 @@ impl Store {
             roots: Mutex::new(HashMap::new()),
             proxy: Default::default(),
         });
-        for scope in store.scopes()? {
+        for scope in store.all_scopes()? {
             if let Ok(root) =
                 cap_std::fs::Dir::open_ambient_dir(&scope.path, cap_std::ambient_authority())
             {
@@ -297,7 +304,21 @@ impl Store {
         *self.settings.lock().unwrap() = s;
         Ok(())
     }
+    /// The workspaces remote callers can use: the whole disk in disk mode, else the listed ones.
     pub fn scopes(&self) -> AppResult<Vec<Scope>> {
+        if self.config().disk_mode {
+            return Ok(vec![disk_scope()]);
+        }
+        self.stored_scopes()
+    }
+    /// Every workspace an execution may belong to, active or not.
+    pub fn all_scopes(&self) -> AppResult<Vec<Scope>> {
+        let mut scopes = self.stored_scopes()?;
+        scopes.push(disk_scope());
+        Ok(scopes)
+    }
+    /// The directories listed on the directories page.
+    pub fn stored_scopes(&self) -> AppResult<Vec<Scope>> {
         let db = self.db.lock().unwrap();
         let mut q = db
             .prepare("SELECT id,name,path,created_at FROM scopes ORDER BY created_at")
@@ -326,15 +347,85 @@ impl Store {
             _ => Err("存在同名授权目录，请在本机为目录设置唯一名称".into()),
         }
     }
+    /// The data directory as the file system resolves it.
+    pub fn data_dir(&self) -> PathBuf {
+        self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone())
+    }
+    /// Directories remote callers may never reach: CloudMCP's own data directory and, in disk
+    /// mode, the user's exclusions.
+    pub fn hidden_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![self.data_dir()];
+        let s = self.config();
+        if s.disk_mode {
+            dirs.extend(s.disk_excludes.iter().map(PathBuf::from));
+        }
+        dirs
+    }
+    /// Whether an absolute path points into a hidden directory.
+    pub fn is_private(&self, path: &Path) -> bool {
+        let hidden = self.hidden_dirs();
+        if hidden.iter().any(|d| path.starts_with(d)) || path.starts_with(&self.dir) {
+            return true;
+        }
+        // Resolve symlinks; for a path that does not exist yet, resolve its nearest existing parent.
+        let mut probe = path;
+        loop {
+            if let Ok(real) = probe.canonicalize() {
+                return hidden.iter().any(|d| real.starts_with(d));
+            }
+            match probe.parent() {
+                Some(parent) => probe = parent,
+                None => return false,
+            }
+        }
+    }
+    /// Switches between the listed directories and the whole disk, and sets the disk exclusions.
+    /// Running executions of the workspaces that stop being available are cancelled.
+    pub fn save_disk(&self, enabled: bool, excludes: Vec<String>) -> AppResult<()> {
+        let mut clean: Vec<String> = Vec::new();
+        for exclude in excludes {
+            let path = Path::new(exclude.trim());
+            if !path.is_absolute() {
+                return Err(format!("排除目录需为绝对路径：{exclude}"));
+            }
+            let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            if path == Path::new("/") {
+                return Err("不能排除整个磁盘".into());
+            }
+            let path = path.to_string_lossy().into_owned();
+            if !clean.contains(&path) {
+                clean.push(path);
+            }
+        }
+        let mut s = self.config();
+        let switched = s.disk_mode != enabled;
+        s.disk_mode = enabled;
+        s.disk_excludes = clean;
+        self.persist(s)?;
+        if switched {
+            if enabled {
+                for scope in self.stored_scopes()? {
+                    crate::executions::cancel_scope(self, Some(&scope.id), "已切换为整盘模式")?;
+                }
+            } else {
+                crate::executions::cancel_scope(self, Some(DISK_ID), "已关闭整盘模式")?;
+            }
+            self.audit("disk.mode", if enabled { "on" } else { "off" }, true);
+        }
+        Ok(())
+    }
     pub fn add_scope(&self, path: &Path, name: Option<&str>) -> AppResult<Scope> {
         let path = path.canonicalize().map_err(err)?;
         if !path.is_dir() {
             return Err("请选择一个目录".into());
         }
-        if self.dir.starts_with(&path) || path.starts_with(&self.dir) {
-            return Err("授权目录不能包含 CloudMCP 自身的数据目录，请选择更具体的项目目录".into());
+        let data = self.data_dir();
+        if data.starts_with(&path) || path.starts_with(&data) {
+            return Err(
+                "授权目录不能包含 CloudMCP 自身的数据目录；要开放整个磁盘请使用整盘模式".into(),
+            );
         }
-        for s in self.scopes()? {
+        for s in self.stored_scopes()? {
             let p = Path::new(&s.path);
             if p.starts_with(&path) || path.starts_with(p) {
                 return Err("此目录已授权，或与现有授权目录重叠".into());
@@ -344,9 +435,8 @@ impl Store {
             cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority()).map_err(err)?;
         let name = name.map(str::to_owned).unwrap_or_else(|| {
             path.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "root".into())
         });
         validate_scope_name(&name)?;
         let scope = Scope {
@@ -375,7 +465,7 @@ impl Store {
     }
     pub fn rename_scope(&self, id: &str, name: &str) -> AppResult<()> {
         validate_scope_name(name)?;
-        let scope = self.scope(id)?;
+        let scope = self.stored_scope(id)?;
         let changed = self.db.lock().unwrap().execute(
             "UPDATE scopes SET name=? WHERE id=? AND NOT EXISTS (SELECT 1 FROM scopes WHERE name=? AND id<>?)",
             params![name, scope.id, name, scope.id],
@@ -386,8 +476,14 @@ impl Store {
         self.audit("scope.rename", name, true);
         Ok(())
     }
+    fn stored_scope(&self, id: &str) -> AppResult<Scope> {
+        self.stored_scopes()?
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "目录未授权或已撤销".into())
+    }
     pub fn remove_scope(&self, id: &str) -> AppResult<()> {
-        let s = self.scope(id)?;
+        let s = self.stored_scope(id)?;
         crate::executions::cancel_scope(self, Some(&s.id), "目录授权已撤销")?;
         self.db
             .lock()
@@ -458,6 +554,15 @@ fn validate_scope_name(name: &str) -> AppResult<()> {
         return Err("目录名称需为 1–80 个字符，不能包含路径分隔符、控制字符或使用 UUID".into());
     }
     Ok(())
+}
+pub const DISK_ID: &str = "disk";
+fn disk_scope() -> Scope {
+    Scope {
+        id: DISK_ID.into(),
+        name: DISK_ID.into(),
+        path: "/".into(),
+        created_at: String::new(),
+    }
 }
 fn new_token() -> String {
     let mut bytes = [0u8; 32];

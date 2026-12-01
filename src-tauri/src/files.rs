@@ -44,6 +44,23 @@ pub fn relative(path: &str, allow_root: bool) -> AppResult<PathBuf> {
     }
     Ok(p)
 }
+const PRIVATE_PATH: &str = "这是 CloudMCP 自身的数据目录，不对外开放";
+/// Opens the scope and checks the relative path, keeping CloudMCP's data directory out of reach
+/// when a scope covers it.
+fn open_path(
+    store: &Store,
+    scope: &str,
+    path: &str,
+    allow_root: bool,
+) -> AppResult<(Arc<Dir>, PathBuf)> {
+    let dir = root(store, scope)?;
+    let path = relative(path, allow_root)?;
+    let base = PathBuf::from(store.scope(scope)?.path);
+    if store.is_private(&base.join(&path)) {
+        return Err(PRIVATE_PATH.into());
+    }
+    Ok((dir, path))
+}
 pub fn root(store: &Store, scope_id: &str) -> AppResult<Arc<Dir>> {
     let scope = store.scope(scope_id)?;
     store
@@ -58,8 +75,8 @@ pub fn list(store: &Store, scope: &str, path: &str, offset: usize) -> AppResult<
     if offset > 10000 {
         return Err("目录分页超出上限，请使用更具体的子目录".into());
     }
-    let dir = root(store, scope)?;
-    let entries = dir.read_dir(relative(path, true)?).map_err(err)?;
+    let (dir, path) = open_path(store, scope, path, true)?;
+    let entries = dir.read_dir(path).map_err(err)?;
     let mut rows = Vec::new();
     for e in entries.skip(offset).take(101) {
         let e = e.map_err(err)?;
@@ -73,8 +90,8 @@ pub fn list(store: &Store, scope: &str, path: &str, offset: usize) -> AppResult<
     )
 }
 pub fn read(store: &Store, scope: &str, path: &str, offset: u64, limit: usize) -> AppResult<Value> {
-    let dir = root(store, scope)?;
-    let mut file = dir.open(relative(path, false)?).map_err(err)?;
+    let (dir, path) = open_path(store, scope, path, false)?;
+    let mut file = dir.open(path).map_err(err)?;
     if !file.metadata().map_err(err)?.is_file() {
         return Err("只能读取普通文件".into());
     }
@@ -104,8 +121,8 @@ pub fn read_lines(
         return Err("line 从 1 开始".into());
     }
     let limit = limit.unwrap_or(READ_LINES_DEFAULT).clamp(1, READ_LINES_MAX);
-    let dir = root(store, scope)?;
-    let file = dir.open(relative(path, false)?).map_err(err)?;
+    let (dir, path) = open_path(store, scope, path, false)?;
+    let file = dir.open(path).map_err(err)?;
     let metadata = file.metadata().map_err(err)?;
     if !metadata.is_file() {
         return Err("只能读取普通文件".into());
@@ -236,8 +253,7 @@ fn numbered_line(number: u64, bytes: &[u8], clipped: bool) -> AppResult<String> 
 }
 pub fn image(store: &Store, scope: &str, path: &str) -> AppResult<Value> {
     use base64::Engine;
-    let dir = root(store, scope)?;
-    let path = relative(path, false)?;
+    let (dir, path) = open_path(store, scope, path, false)?;
     let mime = match path.extension().and_then(|s| s.to_str()) {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
@@ -262,8 +278,7 @@ pub fn write(store: &Store, scope: &str, path: &str, content: &str) -> AppResult
     if content.len() > MAX_WRITE_BYTES {
         return Err("单次写入上限为 1 MiB".into());
     }
-    let dir = root(store, scope)?;
-    let path = relative(path, false)?;
+    let (dir, path) = open_path(store, scope, path, false)?;
     let _mutation = FILE_MUTATIONS.lock().unwrap();
     let parent = open_parent(&dir, &path).map_err(err)?;
     let name = path.file_name().ok_or("文件名为空")?;
@@ -292,8 +307,7 @@ pub fn edit(
     if old_string == new_string {
         return Err("new_string 必须与 old_string 不同".into());
     }
-    let dir = root(store, scope)?;
-    let path = relative(path, false)?;
+    let (dir, path) = open_path(store, scope, path, false)?;
     let _mutation = FILE_MUTATIONS.lock().unwrap();
     let parent = open_parent(&dir, &path).map_err(|e| format!("无法打开目标所在目录：{e}"))?;
     let name = path.file_name().ok_or("文件名为空")?;
@@ -438,8 +452,7 @@ pub fn mutate(
     destination: Option<&str>,
     recursive: bool,
 ) -> AppResult<Value> {
-    let dir = root(store, scope)?;
-    let path = relative(path, false)?;
+    let (dir, path) = open_path(store, scope, path, false)?;
     let _mutation = FILE_MUTATIONS.lock().unwrap();
     match action {
         "mkdir" => if recursive {
@@ -449,7 +462,7 @@ pub fn mutate(
         }
         .map_err(err)?,
         "rename" => {
-            let to = relative(destination.ok_or("缺少 destination")?, false)?;
+            let (_, to) = open_path(store, scope, destination.ok_or("缺少 destination")?, false)?;
             if dir.symlink_metadata(&to).is_ok() {
                 return Err("目标已存在；请先明确处理目标文件".into());
             }
@@ -476,8 +489,9 @@ pub fn search(store: &Store, scope: &str, path: &str, query: &str) -> AppResult<
     if query.is_empty() || query.len() > 1000 {
         return Err("搜索文本应为 1–1000 字节".into());
     }
-    let dir = root(store, scope)?;
-    let mut pending = vec![relative(path, true)?];
+    let (dir, start) = open_path(store, scope, path, true)?;
+    let base = PathBuf::from(store.scope(scope)?.path);
+    let mut pending = vec![start];
     let mut matches = Vec::new();
     let mut scanned = 0;
     let mut visited = 0;
@@ -504,8 +518,12 @@ pub fn search(store: &Store, scope: &str, path: &str, query: &str) -> AppResult<
                 ) {
                     continue;
                 }
+                let child = path.join(name);
+                if store.is_private(&base.join(&child)) {
+                    continue;
+                }
                 if pending.len() < 4000 {
-                    pending.push(path.join(name));
+                    pending.push(child);
                 } else {
                     truncated = true;
                 }
@@ -552,6 +570,57 @@ mod tests {
         let store = Store::open(temp.path().join("data")).unwrap();
         store.add_scope(&project, Some("project")).unwrap();
         (temp, store, project)
+    }
+
+    #[test]
+    fn disk_mode_hides_the_data_directory_and_exclusions() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+
+        let rel = |p: &str| format!("{}/{p}", base.strip_prefix("/").unwrap().display());
+        let store = Store::open(base.join("data")).unwrap();
+        fs::create_dir(base.join("project")).unwrap();
+        store
+            .add_scope(&base.join("project"), Some("project"))
+            .unwrap();
+        fs::create_dir(base.join("secret")).unwrap();
+        fs::write(base.join("secret/key"), "k").unwrap();
+        fs::write(base.join("note.txt"), "hi").unwrap();
+        // Listed directories cannot cover the data directory.
+        assert!(store.add_scope(&base, None).is_err());
+
+        store
+            .save_disk(true, vec![base.join("secret").to_string_lossy().into()])
+            .unwrap();
+        assert_eq!(store.scopes().unwrap().len(), 1);
+        assert!(store.scope("project").is_err());
+        for path in ["data", "data/cloudmcp.sqlite3", "secret", "secret/key", "secret/new"] {
+            assert!(store.is_private(&base.join(path)), "{path}");
+        }
+        assert!(!store.is_private(&base.join("note.txt")));
+        assert!(!store.is_private(&base.join("secretive")));
+        // The disk workspace walks down from "/"; command_exec's sandbox cannot list the system
+        // directories on the way, so the file tool checks only run outside it.
+        if base.ancestors().skip(1).any(|dir| fs::read_dir(dir).is_err()) {
+            eprintln!("skipped file tool checks: ancestors of the temp directory are not readable here");
+            store.save_disk(false, Vec::new()).unwrap();
+            assert_eq!(store.scopes().unwrap()[0].name, "project");
+            return;
+        }
+        assert_eq!(
+            read(&store, "disk", &rel("note.txt"), 0, 100).unwrap()["text"],
+            "hi"
+        );
+        for path in ["data", "data/cloudmcp.sqlite3", "secret", "secret/key"] {
+            assert!(read(&store, "disk", &rel(path), 0, 100).is_err(), "{path}");
+        }
+        assert!(list(&store, "disk", &rel("secret"), 0).is_err());
+        assert!(write(&store, "disk", &rel("data/new.txt"), "x").is_err());
+        assert!(!base.join("data/new.txt").exists());
+
+        store.save_disk(false, Vec::new()).unwrap();
+        assert!(store.scope("disk").is_err());
+        assert_eq!(store.scopes().unwrap()[0].name, "project");
     }
 
     #[test]

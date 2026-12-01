@@ -9,7 +9,7 @@ use tauri::State;
 
 #[tauri::command]
 pub fn snapshot(state: State<'_, Arc<Store>>) -> AppResult<Value> {
-    let scopes = state.scopes()?;
+    let scopes = state.stored_scopes()?;
     let audit = state.audits()?;
     let executions = executions::recent(&state)?;
     let settings = state.config();
@@ -68,6 +68,14 @@ pub fn save_agents(
     agents: crate::store::AgentSettings,
 ) -> AppResult<()> {
     state.save_agents(agents)
+}
+#[tauri::command]
+pub fn save_disk(
+    state: State<'_, Arc<Store>>,
+    enabled: bool,
+    excludes: Vec<String>,
+) -> AppResult<()> {
+    state.save_disk(enabled, excludes)
 }
 #[tauri::command]
 pub fn save_auto_start(state: State<'_, Arc<Store>>, enabled: bool) -> AppResult<()> {

@@ -58,6 +58,7 @@ pub fn run() {
             commands::save_settings,
             commands::save_agents,
             commands::save_auto_start,
+            commands::save_disk,
             commands::start_server,
             commands::stop_server,
             commands::start_tunnel,

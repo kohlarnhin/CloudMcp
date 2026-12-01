@@ -93,6 +93,18 @@ pub fn command(
             "(deny file-write-unlink (literal (param \"ROOT_{index}\")))\n"
         ));
     }
+    // The disk workspace covers CloudMCP's data directory and the user's exclusions; keep them out
+    // of reach. Later rules win in a sandbox profile, so these denies override the allows above.
+    let hidden = store
+        .hidden_dirs()
+        .into_iter()
+        .filter(|d| scopes.iter().any(|s| d.starts_with(&s.path)));
+    for (index, dir) in hidden.enumerate() {
+        cmd.args(["-D", &format!("HIDDEN_{index}={}", dir.display())]);
+        profile.push_str(&format!(
+            "(deny file-read* file-write* (subpath (param \"HIDDEN_{index}\")))\n"
+        ));
+    }
     cmd.args([
         "-D",
         &format!(

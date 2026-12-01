@@ -131,6 +131,8 @@ const snapshot: Snapshot = {
     result_chars: 6000,
     command_timeout_seconds: 3600,
     auto_start: false,
+    disk_mode: false,
+    disk_excludes: [],
     local_agent: 'codex',
     codex_enabled: true,
     codex_path: 'codex',
@@ -203,6 +205,10 @@ export function previewNative(command: string, args?: Record<string, unknown>) {
       return { ...snapshot, settings: { ...snapshot.settings }, cloudflare: { ...snapshot.cloudflare } };
     case 'save_settings':
       Object.assign(snapshot.settings, args?.settings);
+      return null;
+    case 'save_disk':
+      snapshot.settings.disk_mode = Boolean(args?.enabled);
+      snapshot.settings.disk_excludes = (args?.excludes as string[] | undefined) ?? [];
       return null;
     case 'save_auto_start':
       snapshot.settings.auto_start = Boolean(args?.enabled);

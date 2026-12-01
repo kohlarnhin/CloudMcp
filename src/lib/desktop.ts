@@ -16,6 +16,8 @@ export const initialSnapshot: Snapshot = {
     result_chars: 6000,
     command_timeout_seconds: 3600,
     auto_start: false,
+    disk_mode: false,
+    disk_excludes: [],
     local_agent: 'none',
     codex_enabled: false,
     codex_path: 'codex',

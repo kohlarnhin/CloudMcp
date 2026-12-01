@@ -25,7 +25,7 @@ export function SidebarStatus({ data, onOpen }: { data: Snapshot; onOpen: () => 
     </span>
     <span className="sidebar-status-detail dash-truncate" title={state.detail}>{state.detail}</span>
     <span className="sidebar-status-detail">
-      {data.scopes.length} 个目录 · {running ? `${running} 个任务运行中` : '没有运行中的任务'}
+      {data.settings.disk_mode ? '整盘' : `${data.scopes.length} 个目录`} · {running ? `${running} 个任务运行中` : '没有运行中的任务'}
     </span>
   </button>;
 }

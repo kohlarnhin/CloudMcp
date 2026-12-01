@@ -20,6 +20,8 @@ export interface Settings {
   codex_review: boolean;
   pi_enabled: boolean;
   pi_path: string;
+  disk_mode: boolean;
+  disk_excludes: string[];
 }
 
 export type ExecutionStatus = 'starting' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'timed_out' | 'unknown' | 'interrupted';

@@ -134,7 +134,9 @@ export function StatusPage({ data, busy, action, refresh, onOpenSettings, onOpen
         detail={localEndpoint(data.settings.port)} mono />
       <Tile label="隧道" tone={online ? 'running' : data.tunnel_running ? 'warning' : ''}
         value={online ? '已连接' : data.tunnel_running ? '连接中' : '未连接'} detail={named ? '固定域名' : '临时地址'} />
-      <Tile label="授权目录" value={`${data.scopes.length} 个`} detail={data.scopes.map(scope => scope.name).join('、') || '还没有授权目录'} />
+      {data.settings.disk_mode
+        ? <Tile label="授权目录" value="整盘" detail={data.settings.disk_excludes.length ? `排除 ${data.settings.disk_excludes.length} 个目录` : '没有排除目录'} />
+        : <Tile label="授权目录" value={`${data.scopes.length} 个`} detail={data.scopes.map(scope => scope.name).join('、') || '还没有授权目录'} />}
       <Tile label="运行中任务" tone={running ? 'working' : ''} value={`${running} 个`}
         detail={running ? 'Agent 正在工作' : '查看执行记录'} onClick={onOpenExecutions} />
     </div>

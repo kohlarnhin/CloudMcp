@@ -20,6 +20,10 @@ struct Config {
     pi_path: Option<String>,
     #[serde(default)]
     directories: Vec<Directory>,
+    /// Open the whole disk as the `disk` workspace instead of `directories`.
+    disk: Option<bool>,
+    /// Absolute directories hidden from the disk workspace.
+    disk_excludes: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -117,7 +121,11 @@ pub fn run(path: &str) -> AppResult<()> {
             Directory::Named { path, name } => (path, Some(name)),
         };
         let path = expand(&path)?.canonicalize().map_err(err)?;
-        if let Some(scope) = store.scopes()?.iter().find(|s| Path::new(&s.path) == path) {
+        if let Some(scope) = store
+            .stored_scopes()?
+            .iter()
+            .find(|s| Path::new(&s.path) == path)
+        {
             if let Some(name) = name {
                 if name != scope.name {
                     store.rename_scope(&scope.id, &name)?;
@@ -126,6 +134,17 @@ pub fn run(path: &str) -> AppResult<()> {
         } else {
             store.add_scope(&path, name.as_deref())?;
         }
+    }
+    if config.disk.is_some() || config.disk_excludes.is_some() {
+        let current = store.config();
+        let excludes = match config.disk_excludes {
+            Some(list) => list
+                .iter()
+                .map(|p| expand(p).map(|p| p.to_string_lossy().into_owned()))
+                .collect::<AppResult<_>>()?,
+            None => current.disk_excludes,
+        };
+        store.save_disk(config.disk.unwrap_or(current.disk_mode), excludes)?;
     }
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(err)?.block_on(async move {
         server::start(store.clone()).await?;
