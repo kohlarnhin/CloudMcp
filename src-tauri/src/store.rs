@@ -47,6 +47,7 @@ pub struct Settings {
     /// use it only when the user explicitly asks for Codex.
     pub codex_enabled: bool,
     pub codex_path: String,
+    pub codex_remote: bool,
     /// Ask the calling agent to have Codex review its finished changes (delegation=review)
     /// before committing. Needs codex_enabled.
     pub codex_review: bool,
@@ -86,6 +87,7 @@ impl Default for Settings {
             local_agent: "none".into(),
             codex_enabled: false,
             codex_path: find_binary("codex"),
+            codex_remote: true,
             codex_review: false,
             pi_enabled: false,
             pi_path: find_binary("pi"),
@@ -100,6 +102,7 @@ pub struct AgentSettings {
     pub local_agent: String,
     pub codex_enabled: bool,
     pub codex_path: String,
+    pub codex_remote: Option<bool>,
     pub codex_review: bool,
     pub pi_enabled: bool,
     pub pi_path: String,
@@ -280,6 +283,7 @@ impl Store {
         s.local_agent = agents.local_agent;
         s.codex_enabled = agents.codex_enabled;
         s.codex_path = agents.codex_path;
+        s.codex_remote = agents.codex_remote.unwrap_or(s.codex_remote);
         s.codex_review = agents.codex_review;
         s.pi_enabled = agents.pi_enabled;
         s.pi_path = agents.pi_path;
@@ -596,6 +600,7 @@ mod settings_tests {
         let settings = store.config();
         assert_eq!(settings.local_agent, "none");
         assert!(!settings.codex_enabled && !settings.pi_enabled);
+        assert!(settings.codex_remote);
 
         let mut changed = settings.clone();
         changed.local_agent = "elsewhere".into();
@@ -652,6 +657,7 @@ mod settings_tests {
             local_agent: local_agent.into(),
             codex_enabled,
             codex_path: "codex".into(),
+            codex_remote: Some(false),
             codex_review: codex_enabled,
             pi_enabled: false,
             pi_path: "pi".into(),
@@ -662,6 +668,13 @@ mod settings_tests {
         assert!(settings.codex_enabled && settings.codex_review);
         assert_eq!(settings.local_agent, "codex");
         assert_eq!(settings.port, 8787);
+        assert!(!settings.codex_remote);
+        assert!(
+            !Store::open(store.dir.clone())
+                .unwrap()
+                .config()
+                .codex_remote
+        );
         store.save_auto_start(true).unwrap();
         assert!(store.config().auto_start && store.config().codex_review);
     }

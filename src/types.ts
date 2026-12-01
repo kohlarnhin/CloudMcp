@@ -17,6 +17,7 @@ export interface Settings {
   local_agent: 'none' | 'codex' | 'pi';
   codex_enabled: boolean;
   codex_path: string;
+  codex_remote: boolean;
   codex_review: boolean;
   pi_enabled: boolean;
   pi_path: string;

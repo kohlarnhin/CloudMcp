@@ -136,6 +136,7 @@ const snapshot: Snapshot = {
     local_agent: 'codex',
     codex_enabled: true,
     codex_path: 'codex',
+    codex_remote: true,
     codex_review: false,
     pi_enabled: true,
     pi_path: 'pi',

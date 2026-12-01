@@ -62,28 +62,34 @@ git push origin 0.1.1
 ## 连接远端 Agent
 
 1. 启动 CloudMCP，在“授权目录”选择本机目录，确认唯一的对外名称。默认使用文件夹名称，同名文件夹可设置不同别名。
-2. 在“应用设置”检查 cloudflared、Codex 路径及默认执行时限。
+2. 在「应用设置」检查 cloudflared 和默认执行时限，在「Agent」页配置 Codex。
 3. 在“连接概览”启动 MCP 服务，再连接隧道，获取 HTTPS 地址。
 4. 复制配置与令牌，添加到远端 Agent 的 MCP 客户端。
 5. 在远端 Agent 中发起操作；它通过 MCP 调用本机工具。
 
 ### 本机委派：不委派 / Codex / Pi
 
-“设置 → 本机委派”三选一，默认 Codex，修改前需先停止服务：
+在「Agent → 本机 Agent」启用 Codex 或 Pi，并选择默认委派方式。已启用的非默认 Agent 可按需使用。
 
 - **Codex**：提供 `codex_exec`、`codex_portal` 与 codex-delegate 委派说明。
 - **Pi**：提供 `pi_exec`，在授权目录中以你的主目录启动本机 [Pi](https://pi.dev)（`pi --mode json --session-id …`），沿用 `~/.pi` 里的模型、密钥、MCP 与 codemode。新会话由 CloudMCP 分配 ID 并立即返回，续跑时传回原 `session_id` 与新的 `request_id`；结果、日志、等待与验收复用 `execution_*` 工具。需先在本机安装并配置好 Pi。
-- **不委派**：不提供本机 Agent，由调用方直接用 `fs_*` 与 `command_exec` 完成开发、验证、提交和发版。
+- **不委派**：默认选项。由调用方直接用 `fs_*` 与 `command_exec` 完成开发、验证、提交和发版。
 
-选择 Pi 或不委派时：
+新建的远端会话按启用状态加载各本机 Agent 的工具与说明。环境检查也按启用状态检查本机 Agent。
 
-- 远端看不到 `codex_exec`、`codex_portal` 与 codex-delegate 委派流程；不需要导入 `codex-delegate` Skill。
-- `command_exec` 切换为开发工具链模式：`HOME` 为本机主目录，可读取 Git 全局配置（含 `~/.gitconfig*`）与 `~/.ssh`，可使用并写入 `~/.cargo`、`~/.rustup`、pnpm / npm / yarn / bun 缓存、`~/Library/Caches` 及系统临时目录，可读取 Xcode 与命令行工具；授权目录之外的其他位置仍不可写。
-- 环境检查只检查所选 Agent。
+`command_exec` 提供开发工具链模式：`HOME` 为本机主目录，可读取 Git 全局配置（含 `~/.gitconfig*`）与 `~/.ssh`，可使用并写入 `~/.cargo`、`~/.rustup`、pnpm / npm / yarn / bun 缓存、`~/Library/Caches` 及系统临时目录，可读取 Xcode 与命令行工具；授权目录之外的其他位置仍不可写。
 
-无界面运行时可在配置中写 `"local_agent": "none"`、`"codex"` 或 `"pi"`，以及 `"pi_path"`；旧的 `"codex_enabled"` 仍然兼容。
+无界面运行时可在配置中写 `"local_agent": "none"`、`"codex"` 或 `"pi"`，也可设置 `"pi_path"`。旧的 `"codex_enabled"` 仍然兼容。
 
 要使用完整的委派交付流程，把 `skills/codex-delegate` 整个目录导入远端 Agent 的 Skills，并在远端任务中调用 `codex-delegate`。调用者决定方案、独立验收、发起同会话返工，以及完成已授权的提交和发版。 [codex-delegate Skill](skills/codex-delegate/SKILL.md)
+
+### 通过 app-server 执行 Codex
+
+「Agent → 本机 Agent」中的「通过 app-server 执行（--remote）」默认开启。CloudMCP 用配置的 Codex CLI 查询 `codex app-server daemon version`，从已运行的 daemon 读取 `socketPath`。当前执行参数受支持时，以 `codex exec --remote unix://<socketPath>` 执行，Codex Portal 可实时监听额度，macOS 系统权限归启动 daemon 的应用（通常是 Codex Portal）。
+
+探测失败、daemon 未运行或 CLI 不兼容时，以原参数在本地执行，macOS 系统权限归 CloudMCP。Codex CLI 0.172.0 的远程模式拒绝 CloudMCP 所需的工作目录与权限参数，因此该版本会回退本地。 [Codex CLI 0.172.0 远程执行源码](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/remote.rs)
+
+通过 `execution_output` 的 `stream="worker"` 可查看 `remote` 或 `local` 及回退原因。关闭开关可始终使用本地模式，无界面运行时可设置 `"codex_remote": false`。
 
 通用 HTTP 客户端配置示例，具体字段可按远端 Harness 调整：
 

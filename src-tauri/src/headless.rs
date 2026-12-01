@@ -13,6 +13,7 @@ struct Config {
     command_timeout_seconds: Option<u64>,
     codex_path: Option<String>,
     codex_enabled: Option<bool>,
+    codex_remote: Option<bool>,
     /// Default delegation: none, codex or pi. Naming an agent here also enables it.
     local_agent: Option<String>,
     pi_enabled: Option<bool>,
@@ -56,6 +57,7 @@ pub fn run(path: &str) -> AppResult<()> {
         || config.command_timeout_seconds.is_some()
         || config.codex_path.is_some()
         || config.codex_enabled.is_some()
+        || config.codex_remote.is_some()
         || config.local_agent.is_some()
         || config.pi_enabled.is_some()
         || config.codex_review.is_some()
@@ -74,6 +76,9 @@ pub fn run(path: &str) -> AppResult<()> {
             if !enabled && settings.local_agent == "codex" {
                 settings.local_agent = "none".into();
             }
+        }
+        if let Some(remote) = config.codex_remote {
+            settings.codex_remote = remote;
         }
         if let Some(enabled) = config.pi_enabled {
             settings.pi_enabled = enabled;

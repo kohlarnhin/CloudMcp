@@ -21,6 +21,7 @@ export const initialSnapshot: Snapshot = {
     local_agent: 'none',
     codex_enabled: false,
     codex_path: 'codex',
+    codex_remote: true,
     codex_review: false,
     pi_enabled: false,
     pi_path: 'pi',

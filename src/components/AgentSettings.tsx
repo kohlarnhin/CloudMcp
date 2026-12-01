@@ -8,7 +8,7 @@ import { Input } from './ui/input';
 import { SegmentedControl } from './ui/segmented-control';
 import { Switch } from './ui/switch';
 
-type Agents = Pick<Settings, 'local_agent' | 'codex_enabled' | 'codex_path' | 'codex_review' | 'pi_enabled' | 'pi_path'>;
+type Agents = Pick<Settings, 'local_agent' | 'codex_enabled' | 'codex_path' | 'codex_remote' | 'codex_review' | 'pi_enabled' | 'pi_path'>;
 type Agent = 'codex' | 'pi';
 
 export const agentNames = { none: '不委派', codex: 'Codex', pi: 'Pi' } as const;
@@ -20,8 +20,8 @@ const defaultHelp: Record<Settings['local_agent'], string> = {
 const pathInput = 'w-1/2 max-w-[270px] shrink-0 font-mono text-xs';
 
 function pick(settings: Settings): Agents {
-  const { local_agent, codex_enabled, codex_path, codex_review, pi_enabled, pi_path } = settings;
-  return { local_agent, codex_enabled, codex_path, codex_review, pi_enabled, pi_path };
+  const { local_agent, codex_enabled, codex_path, codex_remote, codex_review, pi_enabled, pi_path } = settings;
+  return { local_agent, codex_enabled, codex_path, codex_remote, codex_review, pi_enabled, pi_path };
 }
 
 /** 本机 Agent：开启 Codex / Pi 即支持它们，再选默认委派。服务运行中也能改，远端新会话生效。 */
@@ -52,7 +52,7 @@ export function AgentSettings({ data, refresh, onSaved }: { data: Snapshot; refr
       await refresh();
       setDraft({});
       onSaved();
-      toast.success(data.server_running ? '已保存，远端新建会话后生效' : '已保存');
+      toast.success(data.server_running ? '已保存，远端新会话将使用更新后的 Agent 工具与提示词' : '已保存');
     } catch (error) {
       toast.error(String(error));
     } finally {
@@ -86,6 +86,17 @@ export function AgentSettings({ data, refresh, onSaved }: { data: Snapshot; refr
           <label htmlFor="codex-path" className="text-sm font-medium">Codex 可执行文件</label>
           <Input id="codex-path" required value={agents.codex_path} title={agents.codex_path} disabled={saving}
             onChange={event => update('codex_path', event.target.value)} className={pathInput} />
+        </div>
+        <div className="h1-list-row">
+          <div className="min-w-0">
+            <label htmlFor="codex-remote" className="text-sm font-medium">通过 app-server 执行（--remote）</label>
+            <p id="codex-remote-help" className="settings-help">
+              默认开启，对保存后的 Codex 执行生效。daemon 已运行且支持当前执行参数时，Codex Portal 可实时监听额度，macOS 权限归启动 daemon 的应用。
+              探测失败、daemon 未运行或参数不兼容时，由 CloudMCP 本地执行。
+            </p>
+          </div>
+          <Switch id="codex-remote" checked={agents.codex_remote} disabled={saving} aria-describedby="codex-remote-help"
+            onCheckedChange={value => update('codex_remote', value)} />
         </div>
         <div className="h1-list-row">
           <div className="min-w-0">

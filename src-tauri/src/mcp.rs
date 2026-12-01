@@ -186,7 +186,7 @@ impl Gateway {
         )
     }
     #[tool(
-        description = "Start or resume local Codex from an authorized workspace name. Codex has full host access by default. Set delegation to implement for a delegated implementation or review for read-only analysis and review. Omit session_id for a new session or use a registered ID from execution_list/get to resume. A resumed run inherits its prior role when delegation is omitted. CloudMCP saves the exact session_id from thread.started. One active Codex execution per directory/session. Fetch execution_get before acceptance, since a successful exit only describes the process. Reuse request_id for retries of the same operation."
+        description = "Start or resume local Codex from an authorized workspace name. Codex has full host access by default. When enabled, --remote uses a compatible local app-server daemon for live quota monitoring in Codex Portal and the daemon launcher's macOS permissions, with local execution as the fallback if the daemon is unavailable or the flags are incompatible. Set delegation to implement for a delegated implementation or review for read-only analysis and review. Omit session_id for a new session or use a registered ID from execution_list/get to resume. A resumed run inherits its prior role when delegation is omitted. CloudMCP saves the exact session_id from thread.started. One active Codex execution per directory/session. Fetch execution_get before acceptance, since a successful exit only describes the process. Reuse request_id for retries of the same operation."
     )]
     async fn codex_exec(&self, Parameters(p): Parameters<executions::CodexArgs>) -> CallToolResult {
         let workspace = p.workspace.clone();
