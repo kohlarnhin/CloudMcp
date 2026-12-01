@@ -19,6 +19,7 @@ export interface Settings {
   codex_path: string;
   codex_remote: boolean;
   codex_review: boolean;
+  pi_review: boolean;
   pi_enabled: boolean;
   pi_path: string;
   disk_mode: boolean;

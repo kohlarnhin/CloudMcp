@@ -138,6 +138,7 @@ const snapshot: Snapshot = {
     codex_path: 'codex',
     codex_remote: true,
     codex_review: false,
+    pi_review: false,
     pi_enabled: true,
     pi_path: 'pi',
   },
@@ -187,14 +188,15 @@ let previewPrompt: string | null = null;
 const previewDefault = 'CloudMCP exposes local filesystem tools and persistent background commands to remote agents. Start with workspace_list and use the authorized directory NAME as workspace. Prefer fs_edit when modifying existing files; read with fs_read line mode to locate the text first, and fs_search to find code. command_exec runs with the developer toolchain…';
 function previewAppendix() {
   const s = snapshot.settings;
-  const parts = [{ none: 'Default delegation: none. Read, edit, build, test, commit and release yourself with the fs_* tools and command_exec.',
-    codex: 'Default delegation: Codex. Hand implementation work to codex_exec with delegation=implement, then verify and accept it yourself.',
-    pi: 'Default delegation: Pi. Hand implementation work to pi_exec, then verify and accept it yourself.' }[s.local_agent]];
+  const parts = [{ none: 'Default delegation: none. Read, edit, build, test, fix, commit and release yourself with the fs_* tools and command_exec, including fixes for accepted review findings.',
+    codex: 'Default delegation: Codex. Delegate all of the work to codex_exec with delegation=implement (implementation, investigation and fixes, including fixes for accepted review findings), then verify and accept it yourself.',
+    pi: 'Default delegation: Pi. Delegate all of the work to pi_exec with delegation=implement (implementation, investigation and fixes, including fixes for accepted review findings), then verify and accept it yourself.' }[s.local_agent]];
   const others = [s.codex_enabled && s.local_agent !== 'codex' && 'Codex', s.pi_enabled && s.local_agent !== 'pi' && 'Pi'].filter(Boolean);
-  if (others.length) parts.push(`${others.join(' and ')} ${others.length > 1 ? 'are' : 'is'} supported but not the default: use it only when the user explicitly asks for it.`);
+  if (others.length) parts.push(`Apart from reviews the user requires, delegate work to ${others.join(' or ')} only when the user explicitly asks for that agent.`);
   if (s.codex_enabled) parts.push('Codex: the local Codex agent is available through codex_exec…');
   if (s.pi_enabled) parts.push('Pi: the local Pi agent is available through pi_exec…');
-  if (s.codex_enabled && s.codex_review) parts.push('Review: the user wants Codex to review finished work…');
+  const reviewers = [s.codex_enabled && s.codex_review && 'Codex', s.pi_enabled && s.pi_review && 'Pi'].filter(Boolean);
+  if (reviewers.length) parts.push(`Review: the user requires a review by ${reviewers.join(' and ')} before delivery…`);
   return parts.join('\n\n');
 }
 const frontName = (text: string) => /^---[\s\S]*?^name:\s*(.+)$/m.exec(text)?.[1]?.trim().replace(/^["']|["']$/g, '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-') ?? '';

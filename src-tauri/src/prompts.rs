@@ -22,7 +22,7 @@ const DEFAULT_PROMPT: &str = concat!(
 
 const CODEX_SUPPORT: &str = concat!(
     "Codex: the local Codex agent is available through codex_exec, with the user's own Codex credentials and full host access. ",
-    "Give it the goal, constraints and acceptance criteria; use delegation=implement to leave changes in the worktree, or delegation=review for a read-only review. ",
+    "Give it the goal, constraints and acceptance criteria; use delegation=implement to leave changes in the worktree, or delegation=review for a review. Both run with full access; a reviewer must not edit files, and you check the diff for any edits. ",
     "Follow a run with execution_wait instead of polling execution_get. Resume the exact registered session_id only after the previous execution has stopped; reuse request_id when retrying lost responses. ",
     "After each round, verify the diff and the applicable checks yourself. If acceptance fails, record needs_work with execution_review and send the confirmed findings to the same session_id with a new request_id. ",
     "You keep decisions, commits, tags, pushes and releases. codex_portal shows the local Codex account and quota."
@@ -30,16 +30,31 @@ const CODEX_SUPPORT: &str = concat!(
 
 const PI_SUPPORT: &str = concat!(
     "Pi: the local Pi agent is available through pi_exec, using the user's own models, keys, MCP servers and codemode, with full access on this machine. ",
-    "Give it the goal, constraints and acceptance criteria, then follow it with execution_wait. ",
+    "Give it the goal, constraints and acceptance criteria; use delegation=implement for implementation or delegation=review for a review (full access; it must not edit files), then follow it with execution_wait. ",
     "After each round, inspect the diff with fs_read/fs_search or command_exec (git diff) and run the project's checks. If acceptance fails, record needs_work with execution_review and resume the same Pi session_id with a new request_id and the confirmed findings. ",
     "You keep decisions, commits, pushes and releases."
 );
 
-const REVIEW_STEP: &str = concat!(
-    "Review: the user wants Codex to review finished work. Once the changes are complete (yours or a delegated agent's) and the checks pass, and before any commit, push or release, ",
-    "start a new codex_exec run with delegation=review, giving the goal and asking it to review the uncommitted diff for bugs, regressions and missing tests; follow it with execution_wait. ",
-    "Fix the findings you confirm, rerun the checks, and say in your report what the review found and what you changed. Skip it for work with no code changes."
+const REVIEW_HOW: &str = concat!(
+    "Once the changes are complete (yours or a delegated agent's) and the checks pass, and before any push or release, ",
+    "ask each required reviewer to review this task's changes for bugs, regressions and missing tests, giving the goal: commit locally first and review that commit, or review the uncommitted diff. Wait for each result with execution_wait. ",
+    "Reviewers run with full access and must not edit files; check git status afterwards and treat any edit as a finding to judge. ",
+    "Judge each finding yourself. You may reject findings you disagree with. Fix accepted findings directly and rerun the checks. ",
+    "Report the findings and fixes to the user, including every rejected finding and why you rejected it. Skip the review for work with no code changes."
 );
+
+/// Each agent's review switch is independent; only the enabled ones are required.
+fn review_step(config: &Settings) -> Option<String> {
+    let codex = config.codex_enabled && config.codex_review;
+    let pi = config.pi_enabled && config.pi_review;
+    let who = match (codex, pi) {
+        (true, true) => "Review: the user requires a review by Codex (a new codex_exec run with delegation=review) and by Pi (a new pi_exec run with delegation=review) before delivery, whatever the default delegation. ",
+        (true, false) => "Review: the user requires a Codex review (a new codex_exec run with delegation=review) before delivery, whatever the default delegation. Pi review is off. ",
+        (false, true) => "Review: the user requires a Pi review (a new pi_exec run with delegation=review) before delivery, whatever the default delegation. Codex review is off. ",
+        (false, false) => return None,
+    };
+    Some(format!("{who}{REVIEW_HOW}"))
+}
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -74,12 +89,12 @@ pub fn custom(store: &Store) -> Option<String> {
 
 /// The part CloudMCP writes from the Agent settings; empty when no local agent is supported.
 pub fn appendix(config: &Settings) -> String {
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     parts.push(match config.local_agent.as_str() {
-        "codex" => "Default delegation: Codex. Hand implementation work to codex_exec with delegation=implement, then verify and accept it yourself. Small edits can still be made directly.",
-        "pi" => "Default delegation: Pi. Hand implementation work to pi_exec, then verify and accept it yourself. Small edits can still be made directly.",
-        _ => "Default delegation: none. Read, edit, build, test, commit and release yourself with the fs_* tools and command_exec.",
-    });
+        "codex" => "Default delegation: Codex. Delegate all of the work to codex_exec with delegation=implement (implementation, investigation and fixes, including fixes for accepted review findings), then verify and accept it yourself.",
+        "pi" => "Default delegation: Pi. Delegate all of the work to pi_exec with delegation=implement (implementation, investigation and fixes, including fixes for accepted review findings), then verify and accept it yourself.",
+        _ => "Default delegation: none. Read, edit, build, test, fix, commit and release yourself with the fs_* tools and command_exec, including fixes for accepted review findings.",
+    }.to_owned());
     let others: Vec<&str> = config
         .on_request()
         .into_iter()
@@ -87,20 +102,18 @@ pub fn appendix(config: &Settings) -> String {
         .collect();
     if !others.is_empty() {
         parts.push(match others.as_slice() {
-            [one] if *one == "Codex" => "Codex is supported but not the default: use it only when the user explicitly asks for Codex.",
-            [_] => "Pi is supported but not the default: use it only when the user explicitly asks for Pi.",
-            _ => "Codex and Pi are supported but not the default: use one only when the user explicitly asks for it.",
-        });
+            [one] if *one == "Codex" => "Apart from reviews the user requires, delegate work to Codex only when the user explicitly asks for Codex.",
+            [_] => "Apart from reviews the user requires, delegate work to Pi only when the user explicitly asks for Pi.",
+            _ => "Apart from reviews the user requires, delegate work to Codex or Pi only when the user explicitly asks for that agent.",
+        }.to_owned());
     }
     if config.codex_enabled {
-        parts.push(CODEX_SUPPORT);
+        parts.push(CODEX_SUPPORT.to_owned());
     }
     if config.pi_enabled {
-        parts.push(PI_SUPPORT);
+        parts.push(PI_SUPPORT.to_owned());
     }
-    if config.codex_enabled && config.codex_review {
-        parts.push(REVIEW_STEP);
-    }
+    parts.extend(review_step(config));
     parts.join("\n\n")
 }
 
@@ -164,6 +177,69 @@ mod tests {
 
         save(&store, Some(String::new())).unwrap();
         assert!(custom(&store).is_none());
+    }
+
+    #[test]
+    fn review_instructions_require_a_decision_and_report_for_each_finding() {
+        let mut config = Settings {
+            codex_enabled: true,
+            pi_enabled: true,
+            ..Settings::default()
+        };
+        assert!(!appendix(&config).contains("Review:"));
+
+        config.codex_review = true;
+        for default in ["none", "pi"] {
+            config.local_agent = default.into();
+            let text = appendix(&config);
+            assert!(text.contains("Apart from reviews the user requires, delegate work to Codex"));
+            assert!(text.contains("the user requires a Codex review"));
+            assert!(text.contains("whatever the default delegation. Pi review is off."));
+            assert!(text.contains("commit locally first and review that commit"));
+            assert!(text.contains("Wait for each result with execution_wait."));
+        }
+        let text = appendix(&config);
+        assert!(text.contains("before any push or release, ask each required reviewer"));
+        assert!(text.contains("Judge each finding yourself."));
+        assert!(text.contains("You may reject findings you disagree with."));
+        assert!(text.contains("Fix accepted findings directly and rerun the checks."));
+        assert!(text.contains(
+            "Report the findings and fixes to the user, including every rejected finding and why you rejected it."
+        ));
+    }
+
+    #[test]
+    fn codex_and_pi_reviews_are_independent() {
+        let mut config = Settings {
+            codex_enabled: true,
+            pi_enabled: true,
+            pi_review: true,
+            ..Settings::default()
+        };
+        let text = appendix(&config);
+        assert!(text
+            .contains("the user requires a Pi review (a new pi_exec run with delegation=review"));
+        assert!(text.contains("Codex review is off."));
+
+        config.codex_review = true;
+        let text = appendix(&config);
+        assert!(text.contains("a review by Codex"));
+        assert!(text.contains("and by Pi"));
+
+        config.pi_enabled = false;
+        assert!(appendix(&config).contains("Pi review is off."));
+    }
+
+    #[test]
+    fn default_delegation_hands_over_all_of_the_work() {
+        let mut config = Settings {
+            codex_enabled: true,
+            local_agent: "codex".into(),
+            ..Settings::default()
+        };
+        assert!(appendix(&config).contains("Delegate all of the work to codex_exec"));
+        config.local_agent = "none".into();
+        assert!(appendix(&config).contains("including fixes for accepted review findings"));
     }
 
     #[test]

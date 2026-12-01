@@ -33,7 +33,7 @@ pub struct Gateway {
 }
 impl Gateway {
     pub fn new(store: Arc<Store>) -> Self {
-        // Settings can only change while the server is stopped, so each session reads them once.
+        // 每个新会话用同一份 Agent 设置生成工具描述和提示词。
         let config = store.config();
         let codex_enabled = config.codex_enabled;
         let pi_enabled = config.pi_enabled;
@@ -61,6 +61,36 @@ impl Gateway {
             for name in CODEX_TOOLS {
                 tool_router.remove_route(name);
             }
+        }
+        // mcpcall 等客户端收不到初始化提示，默认委派和审查要求也写进工具描述。
+        let mut append = |name: &str, note: &str| {
+            if let Some(description) = tool_router
+                .map
+                .get_mut(name)
+                .and_then(|route| route.attr.description.as_mut())
+            {
+                description.to_mut().push_str(note);
+            }
+        };
+        let default_note = match config.local_agent.as_str() {
+            "codex" => DEFAULT_CODEX_NOTE,
+            "pi" => DEFAULT_PI_NOTE,
+            _ => DEFAULT_NONE_NOTE,
+        };
+        // 默认 Agent 自己的工具也写明默认委派，只启用一个 Agent 时同样可见。
+        append("codex_exec", default_note);
+        append("pi_exec", default_note);
+        if config.local_agent != "codex" {
+            append("codex_exec", CODEX_ON_REQUEST_NOTE);
+        }
+        if config.local_agent != "pi" {
+            append("pi_exec", PI_ON_REQUEST_NOTE);
+        }
+        if config.codex_review {
+            append("codex_exec", REVIEW_NOTE);
+        }
+        if config.pi_review {
+            append("pi_exec", REVIEW_NOTE);
         }
         if config.local_agent != "codex" {
             if let Some(route) = tool_router.map.get_mut("command_exec") {
@@ -169,6 +199,20 @@ struct SearchArgs {
 }
 const COMMAND_EXEC_DIRECT: &str = "Start a durably recorded shell command in an authorized directory, identified by workspace name. Codex is not the default delegate, so this is the build and delivery tool: the macOS sandbox keeps writes to authorized directories, toolchain caches and temp directories, while HOME is the user's real home with Git/SSH config, Rust (cargo, rustup), Node (pnpm, npm, yarn, bun) and Xcode command line tools available. Execution timeout defaults to the local setting (1 hour), up to 86400 seconds. wait_seconds only controls this response (0–10 seconds); a running process continues independently of HTTP and remote-agent disconnection; use execution_wait for long builds and tests. Reuse request_id on retries. Returns run_id, status and bounded output.";
 
+const DEFAULT_NONE_NOTE: &str = " Default delegation is none: do all of the work yourself with the file and command tools, including fixes for accepted review findings.";
+const DEFAULT_PI_NOTE: &str = " Default delegation is Pi: delegate all of the work to pi_exec with delegation=implement, including fixes for accepted review findings.";
+const DEFAULT_CODEX_NOTE: &str = " Default delegation is Codex: delegate all of the work to codex_exec with delegation=implement, including fixes for accepted review findings.";
+const CODEX_ON_REQUEST_NOTE: &str =
+    " Apart from a required review, use codex_exec only when the user explicitly asks for Codex.";
+const PI_ON_REQUEST_NOTE: &str =
+    " Apart from a required review, use pi_exec only when the user explicitly asks for Pi.";
+
+const REVIEW_NOTE: &str = concat!(
+    " Review required: after code changes pass checks, start a new run here with delegation=review to review this task's changes (a local commit or the uncommitted diff). ",
+    "Use execution_wait for the review result before any push or release. ",
+    "Judge each finding yourself, fix accepted findings directly, rerun the checks, and report every rejected finding and its reason to the user."
+);
+
 #[tool_router]
 impl Gateway {
     #[tool(
@@ -186,7 +230,7 @@ impl Gateway {
         )
     }
     #[tool(
-        description = "Start or resume local Codex from an authorized workspace name. Codex has full host access by default. When enabled, --remote uses a compatible local app-server daemon for live quota monitoring in Codex Portal and the daemon launcher's macOS permissions, with local execution as the fallback if the daemon is unavailable or the flags are incompatible. Set delegation to implement for a delegated implementation or review for read-only analysis and review. Omit session_id for a new session or use a registered ID from execution_list/get to resume. A resumed run inherits its prior role when delegation is omitted. CloudMCP saves the exact session_id from thread.started. One active Codex execution per directory/session. Fetch execution_get before acceptance, since a successful exit only describes the process. Reuse request_id for retries of the same operation."
+        description = "Start or resume local Codex from an authorized workspace name. Codex has full host access by default. When enabled, --remote uses a compatible local app-server daemon for live quota monitoring in Codex Portal and the daemon launcher's macOS permissions. CloudMCP prepares the workspace and permissions on the daemon before executing and falls back to local execution if remote startup fails. Set delegation to implement for a delegated implementation or review for read-only analysis and review. Omit session_id for a new session or use a registered ID from execution_list/get to resume. A resumed run inherits its prior role when delegation is omitted. CloudMCP saves the exact session_id from thread.started. One active Codex execution per directory/session. Fetch execution_get before acceptance for the result, execution_mode and any fallback_reason. Reuse request_id for retries of the same operation."
     )]
     async fn codex_exec(&self, Parameters(p): Parameters<executions::CodexArgs>) -> CallToolResult {
         let workspace = p.workspace.clone();
@@ -197,7 +241,7 @@ impl Gateway {
         )
     }
     #[tool(
-        description = "Start or resume the local Pi coding agent (pi.dev) in an authorized workspace. Pi runs with the user's own Pi configuration: models, API keys, settings, MCP servers and codemode from ~/.pi, and its read/write/edit/bash tools have full access to this machine. Omit session_id for a new session; CloudMCP assigns the session ID and returns it immediately. To continue, pass a registered session_id from execution_list/get with a new request_id once the previous run has stopped. One active Pi execution per directory/session. Follow with execution_wait; the summary holds Pi's final answer. Verify the diff and checks yourself before acceptance, then record it with execution_review. Reuse request_id for retries of the same operation."
+        description = "Start or resume the local Pi coding agent (pi.dev) in an authorized workspace. Pi runs with the user's own Pi configuration: models, API keys, settings, MCP servers and codemode from ~/.pi, and its read/write/edit/bash tools have full access to this machine. Omit session_id for a new session; CloudMCP assigns the session ID and returns it immediately. To continue, pass a registered session_id from execution_list/get with a new request_id once the previous run has stopped. One active Pi execution per directory/session. Follow with execution_wait; the summary holds Pi's final answer. Verify the diff and checks yourself before acceptance, then record it with execution_review. Reuse request_id for retries of the same operation. Set delegation to implement for delegated work or review for a review; a reviewer must not edit files."
     )]
     async fn pi_exec(&self, Parameters(p): Parameters<executions::PiArgs>) -> CallToolResult {
         let workspace = p.workspace.clone();
@@ -622,6 +666,81 @@ mod tests {
         assert!(reviewed.contains("Review:"));
         settings.codex_enabled = false;
         assert!(store.save_settings(settings).is_err(), "review needs Codex");
+    }
+
+    #[test]
+    fn listed_codex_description_includes_review_only_when_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("data")).unwrap();
+        let description = || {
+            Gateway::new(store.clone())
+                .tool_router
+                .list_all()
+                .into_iter()
+                .find(|tool| tool.name == "codex_exec")
+                .unwrap()
+                .description
+                .unwrap()
+        };
+        let mut settings = store.config();
+        settings.codex_enabled = true;
+        store.save_settings(settings.clone()).unwrap();
+        let base = description();
+        assert!(!base.contains("before any commit, push or release"));
+
+        settings.codex_review = true;
+        store.save_settings(settings.clone()).unwrap();
+        let reviewed = description();
+        let note = reviewed.strip_prefix(base.as_ref()).unwrap();
+        assert!(note
+            .contains("start a new run here with delegation=review to review this task's changes"));
+        assert!(
+            note.contains("Use execution_wait for the review result before any push or release")
+        );
+        assert!(note.contains("fix accepted findings directly, rerun the checks"));
+        assert!(note.contains("report every rejected finding and its reason to the user"));
+
+        settings.codex_review = false;
+        store.save_settings(settings).unwrap();
+        assert_eq!(description(), base);
+    }
+
+    #[test]
+    fn tool_descriptions_carry_the_default_delegation() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("data")).unwrap();
+        let description = |name: &str| {
+            Gateway::new(store.clone())
+                .tool_router
+                .list_all()
+                .into_iter()
+                .find(|tool| tool.name == name)
+                .unwrap()
+                .description
+                .unwrap()
+                .into_owned()
+        };
+        let mut settings = store.config();
+        settings.codex_enabled = true;
+        settings.pi_enabled = true;
+        settings.local_agent = "none".into();
+        store.save_settings(settings.clone()).unwrap();
+        let codex = description("codex_exec");
+        assert!(codex.contains("Default delegation is none: do all of the work yourself"));
+        assert!(codex.contains("only when the user explicitly asks for Codex"));
+        assert!(description("pi_exec").contains("only when the user explicitly asks for Pi"));
+
+        settings.local_agent = "pi".into();
+        store.save_settings(settings.clone()).unwrap();
+        assert!(description("codex_exec").contains("Default delegation is Pi"));
+        assert!(description("pi_exec").contains("Default delegation is Pi"));
+        assert!(!description("pi_exec").contains("explicitly asks for Pi"));
+
+        settings.local_agent = "codex".into();
+        store.save_settings(settings).unwrap();
+        assert!(description("codex_exec").contains("Default delegation is Codex"));
+        assert!(!description("codex_exec").contains("explicitly asks for Codex"));
+        assert!(description("pi_exec").contains("Default delegation is Codex"));
     }
 
     #[test]

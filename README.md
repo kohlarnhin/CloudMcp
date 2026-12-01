@@ -83,13 +83,21 @@ git push origin 0.1.1
 
 要使用完整的委派交付流程，把 `skills/codex-delegate` 整个目录导入远端 Agent 的 Skills，并在远端任务中调用 `codex-delegate`。调用者决定方案、独立验收、发起同会话返工，以及完成已授权的提交和发版。 [codex-delegate Skill](skills/codex-delegate/SKILL.md)
 
+### 默认委派与完成后审查
+
+「Agent → 本机 Agent」分三页：「默认委派」选择不委派、Codex 或 Pi，选中后所有工作（实现、调查、修复审查意见）都交给它；同一页按已启用的 Agent 列出「完成后让 Codex 审查」「完成后让 Pi 审查」，两个开关互相独立，例如可以只让 Codex 审查、Pi 不审查。「Codex」和「Pi」页只管启用和可执行文件等。
+
+开启某个 Agent 的审查后，不论默认委派是谁，代码改完且检查通过时，调用方都须在推送或发布前用 `codex_exec` 或 `pi_exec` 发起 `delegation="review"`，审查本次任务的改动（可先本地提交再审查该提交，也可审查未提交的 diff），并用 `execution_wait` 等待结果。审查与实现一样以完整权限（yolo）运行，可以跑测试和构建；角色提示要求审查者不改文件，调用方审查后核对 `git status`，发现改动按审查意见处理。新建 MCP 会话的初始化提示和对应工具描述都会写明默认委派和审查要求，收不到初始化提示的客户端也能从工具描述看到。
+
+调用方自行判断每条意见，可拒绝不认同的意见。按默认委派修复采纳的问题并复跑检查，向用户汇报审查和修复结果，逐条说明拒绝了哪些意见及理由。
+
 ### 通过 app-server 执行 Codex
 
-「Agent → 本机 Agent」中的「通过 app-server 执行（--remote）」默认开启。CloudMCP 用配置的 Codex CLI 查询 `codex app-server daemon version`，从已运行的 daemon 读取 `socketPath`。当前执行参数受支持时，以 `codex exec --remote unix://<socketPath>` 执行，Codex Portal 可实时监听额度，macOS 系统权限归启动 daemon 的应用（通常是 Codex Portal）。
+「Agent → 本机 Agent」中的「通过 app-server 执行（--remote）」默认开启。CloudMCP 用配置的 Codex CLI 查询 `codex app-server daemon version`，通过返回的 Unix socket 在 daemon 上准备线程。线程使用授权目录，审批策略为 `never`。实现和审查都使用 `danger-full-access`。新线程保存名称后由 `codex exec --remote` 按会话 ID 接手，已有会话用 `thread/resume` 应用并核对目录与权限。Codex Portal 可实时监听额度，macOS 系统权限归启动 daemon 的应用（通常是 Codex Portal）。
 
-探测失败、daemon 未运行或 CLI 不兼容时，以原参数在本地执行，macOS 系统权限归 CloudMCP。Codex CLI 0.172.0 的远程模式拒绝 CloudMCP 所需的工作目录与权限参数，因此该版本会回退本地。 [Codex CLI 0.172.0 远程执行源码](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/remote.rs)
+Codex CLI 0.172.0 通过上述协议设置目录和权限，CLI 接收会话 ID、stdin 和输出选项。daemon 不可用、线程准备失败，或已加载的会话仍使用其他目录或权限时，CloudMCP 回退本地。CLI 开始输出执行事件后，由当前运行返回结果。 [Codex CLI 0.172.0 远程执行源码](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/remote.rs)
 
-通过 `execution_output` 的 `stream="worker"` 可查看 `remote` 或 `local` 及回退原因。关闭开关可始终使用本地模式，无界面运行时可设置 `"codex_remote": false`。
+通过 `execution_get` 的 `execution_mode` 可查看 `remote` 或 `local`，回退时会附上 `fallback_reason`。`execution_output` 的 `stream="worker"` 也保留诊断记录。关闭开关可始终使用本地模式，无界面运行时可设置 `"codex_remote": false`。
 
 通用 HTTP 客户端配置示例，具体字段可按远端 Harness 调整：
 
@@ -122,7 +130,7 @@ git push origin 0.1.1
 | `fs_write` | 原子创建或替换文本文件，单次最多 1 MiB |
 | `fs_mutate` | mkdir / rename / remove，递归操作需显式指定 |
 | `command_exec` | 自动记录并后台执行目录内的命令，短暂等待后返回执行编号、状态与有限输出 |
-| `codex_exec` | 新建或明确续跑本机 Codex 会话，默认完整权限，可选委派实施或只读审查角色 |
+| `codex_exec` | 新建或明确续跑本机 Codex 会话，默认完整权限，可选委派实施或审查角色 |
 | `codex_portal` | 用 `action=status` 查询本机 Codex Portal 额度，或用 `action=switch` 触发 Portal 自行决定是否切换账号 |
 | `pi_exec` | 选择 Pi 委派时提供：新建或按 `session_id` 续跑本机 Pi 会话，使用 `~/.pi` 中的配置 |
 | `execution_list` | 按目录名称分页查询执行；可用 kind=codex 只查 Codex 会话 |
@@ -136,7 +144,7 @@ git push origin 0.1.1
 
 目录内具备读取、新建、修改、重命名、删除和命令执行权限。直接文件操作使用 `cap-std` 目录能力句柄，拒绝绝对路径、父路径跳转和逃出授权根的符号链接。授权目录不能重叠，也不能包含 CloudMCP 应用数据目录。
 
-普通 `command_exec` 使用 macOS 原生 `sandbox-exec`。授权目录可读写，系统运行时目录只读，另有临时目录。`HOME` 为所选授权根，命令使用相对路径。`codex_exec` 默认以完整权限启动 Codex，工作目录用来定位项目。用 `delegation="implement"` 发送委派实施规则，或用 `delegation="review"` 进行只读审查。续跑省略 `delegation` 时沿用上一轮角色。
+普通 `command_exec` 使用 macOS 原生 `sandbox-exec`。授权目录可读写，系统运行时目录只读，另有临时目录。`HOME` 为所选授权根，命令使用相对路径。`codex_exec` 默认以完整权限启动 Codex，工作目录用来定位项目。用 `delegation="implement"` 发送委派实施规则，或用 `delegation="review"` 进行审查（同样完整权限，角色提示要求不改文件）。续跑省略 `delegation` 时沿用上一轮角色。
 
 `command_exec` 对 macOS 当前选用的 Apple 开发工具目录入口及其 `usr` 子目录提供只读访问，供系统 Git 加载运行依赖。由于命令的 `HOME` 是项目目录，可在仓库级 Git 配置中设置提交作者。
 

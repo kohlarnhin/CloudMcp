@@ -18,6 +18,7 @@ struct Config {
     local_agent: Option<String>,
     pi_enabled: Option<bool>,
     codex_review: Option<bool>,
+    pi_review: Option<bool>,
     pi_path: Option<String>,
     #[serde(default)]
     directories: Vec<Directory>,
@@ -61,6 +62,7 @@ pub fn run(path: &str) -> AppResult<()> {
         || config.local_agent.is_some()
         || config.pi_enabled.is_some()
         || config.codex_review.is_some()
+        || config.pi_review.is_some()
         || config.pi_path.is_some()
     {
         let mut settings = store.config();
@@ -82,12 +84,16 @@ pub fn run(path: &str) -> AppResult<()> {
         }
         if let Some(enabled) = config.pi_enabled {
             settings.pi_enabled = enabled;
+            settings.pi_review &= enabled;
             if !enabled && settings.local_agent == "pi" {
                 settings.local_agent = "none".into();
             }
         }
         if let Some(review) = config.codex_review {
             settings.codex_review = review;
+        }
+        if let Some(review) = config.pi_review {
+            settings.pi_review = review;
         }
         if let Some(agent) = config.local_agent {
             match agent.as_str() {

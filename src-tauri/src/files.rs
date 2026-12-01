@@ -594,15 +594,27 @@ mod tests {
             .unwrap();
         assert_eq!(store.scopes().unwrap().len(), 1);
         assert!(store.scope("project").is_err());
-        for path in ["data", "data/cloudmcp.sqlite3", "secret", "secret/key", "secret/new"] {
+        for path in [
+            "data",
+            "data/cloudmcp.sqlite3",
+            "secret",
+            "secret/key",
+            "secret/new",
+        ] {
             assert!(store.is_private(&base.join(path)), "{path}");
         }
         assert!(!store.is_private(&base.join("note.txt")));
         assert!(!store.is_private(&base.join("secretive")));
         // The disk workspace walks down from "/"; command_exec's sandbox cannot list the system
         // directories on the way, so the file tool checks only run outside it.
-        if base.ancestors().skip(1).any(|dir| fs::read_dir(dir).is_err()) {
-            eprintln!("skipped file tool checks: ancestors of the temp directory are not readable here");
+        if base
+            .ancestors()
+            .skip(1)
+            .any(|dir| fs::read_dir(dir).is_err())
+        {
+            eprintln!(
+                "skipped file tool checks: ancestors of the temp directory are not readable here"
+            );
             store.save_disk(false, Vec::new()).unwrap();
             assert_eq!(store.scopes().unwrap()[0].name, "project");
             return;

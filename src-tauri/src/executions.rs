@@ -75,6 +75,13 @@ pub enum DelegationRole {
     Review,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    Local,
+    Remote,
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Specification {
     pub kind: Kind,
@@ -100,6 +107,10 @@ pub struct Record {
     pub session_id: Option<String>,
     pub codex_home: Option<String>,
     pub codex_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<ExecutionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
     pub timeout_seconds: u64,
     pub created_at: String,
     pub updated_at: String,
@@ -154,7 +165,7 @@ pub struct CodexArgs {
     pub acceptance_criteria: String,
     /// Omit for a new session; specify a registered ID to resume. Never use --last.
     pub session_id: Option<String>,
-    /// Set implement for a delegated implementation or review for read-only review.
+    /// Set implement for a delegated implementation or review for a review; both run with full access.
     /// When omitted on resume, retain the previous round's role.
     pub delegation: Option<DelegationRole>,
     pub timeout_seconds: Option<u64>,
@@ -169,6 +180,9 @@ pub struct PiArgs {
     pub acceptance_criteria: String,
     /// Omit for a new session; specify a registered Pi session ID from execution_list/get to resume.
     pub session_id: Option<String>,
+    /// Set implement for a delegated implementation or review for a review (must not edit files).
+    /// Applies to this round only.
+    pub delegation: Option<DelegationRole>,
     pub timeout_seconds: Option<u64>,
     pub wait_seconds: Option<u64>,
 }
@@ -342,7 +356,13 @@ pub fn view(store: &Store, scope: &Scope, r: &Record, detail: bool) -> Value {
     if let Some(role) = r.delegation {
         result["delegation"] = json!(role);
     }
+    if let Some(mode) = r.execution_mode {
+        result["execution_mode"] = json!(mode);
+    }
     if detail {
+        if let Some(reason) = &r.fallback_reason {
+            result["fallback_reason"] = json!(clipped(&privacy::text(reason), cap));
+        }
         result["command"] = json!(clipped(&privacy::text(&r.spec.command), cap));
         result["prompt"] = json!(clipped(&privacy::text(&r.spec.prompt), cap / 2));
         result["stdout"] = json!(clipped(&privacy::text(&r.stdout_tail), cap / 2));
@@ -513,7 +533,7 @@ pub async fn pi(store: Arc<Store>, p: PiArgs) -> AppResult<Value> {
             acceptance_criteria: p.acceptance_criteria,
             session_id: p.session_id,
             timeout_seconds: p.timeout_seconds,
-            delegation: None,
+            delegation: p.delegation,
         },
         p.wait_seconds.unwrap_or(1),
     )
@@ -565,6 +585,8 @@ async fn launch(
         } else {
             config.codex_path
         },
+        execution_mode: None,
+        fallback_reason: None,
         timeout_seconds: timeout,
         created_at: timestamp.clone(),
         updated_at: timestamp.clone(),
@@ -876,6 +898,8 @@ mod tests {
             session_id: None,
             codex_home: None,
             codex_path: "codex".into(),
+            execution_mode: None,
+            fallback_reason: None,
             timeout_seconds: 60,
             created_at: now(),
             updated_at: now(),
@@ -944,6 +968,8 @@ mod tests {
             session_id: None,
             codex_home: None,
             codex_path: "codex".into(),
+            execution_mode: None,
+            fallback_reason: None,
             timeout_seconds: 60,
             created_at: timestamp.clone(),
             updated_at: timestamp.clone(),

@@ -54,6 +54,9 @@ pub struct Settings {
     /// Whether pi_exec is offered at all; same rules as codex_enabled.
     pub pi_enabled: bool,
     pub pi_path: String,
+    /// Ask the calling agent to have Pi review its finished changes (pi_exec delegation=review)
+    /// before committing. Needs pi_enabled. Independent of codex_review.
+    pub pi_review: bool,
     /// Open the whole disk ("/") as one workspace named `disk` instead of the listed directories.
     /// The listed directories are kept and come back when this is turned off.
     pub disk_mode: bool,
@@ -91,6 +94,7 @@ impl Default for Settings {
             codex_review: false,
             pi_enabled: false,
             pi_path: find_binary("pi"),
+            pi_review: false,
             disk_mode: false,
             disk_excludes: Vec::new(),
         }
@@ -106,6 +110,8 @@ pub struct AgentSettings {
     pub codex_review: bool,
     pub pi_enabled: bool,
     pub pi_path: String,
+    #[serde(default)]
+    pub pi_review: bool,
 }
 fn validate_agents(s: &Settings) -> AppResult<()> {
     if !matches!(s.local_agent.as_str(), "none" | "codex" | "pi") {
@@ -119,6 +125,9 @@ fn validate_agents(s: &Settings) -> AppResult<()> {
     }
     if s.codex_review && !s.codex_enabled {
         return Err("请先启用 Codex，再打开完成后审查".into());
+    }
+    if s.pi_review && !s.pi_enabled {
+        return Err("请先启用 Pi，再打开完成后审查".into());
     }
     if s.codex_enabled && s.codex_path.trim().is_empty() {
         return Err("Codex 可执行文件路径不能为空".into());
@@ -226,6 +235,7 @@ impl Store {
             settings.local_agent = "none".into();
         }
         settings.codex_review &= settings.codex_enabled;
+        settings.pi_review &= settings.pi_enabled;
         let token: String = db
             .query_row("SELECT value FROM settings WHERE key='token'", [], |r| {
                 r.get(0)
@@ -287,6 +297,7 @@ impl Store {
         s.codex_review = agents.codex_review;
         s.pi_enabled = agents.pi_enabled;
         s.pi_path = agents.pi_path;
+        s.pi_review = agents.pi_review;
         validate_agents(&s)?;
         self.persist(s)
     }
@@ -661,6 +672,7 @@ mod settings_tests {
             codex_review: codex_enabled,
             pi_enabled: false,
             pi_path: "pi".into(),
+            pi_review: false,
         };
         assert!(store.save_agents(agents("codex", false)).is_err());
         store.save_agents(agents("codex", true)).unwrap();

@@ -23,6 +23,7 @@ export const initialSnapshot: Snapshot = {
     codex_path: 'codex',
     codex_remote: true,
     codex_review: false,
+    pi_review: false,
     pi_enabled: false,
     pi_path: 'pi',
   },

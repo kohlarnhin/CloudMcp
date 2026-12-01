@@ -1,5 +1,5 @@
 use crate::{
-    executions::{self, DelegationRole, Kind, Record, Status, LOG_LIMIT},
+    executions::{self, DelegationRole, ExecutionMode, Kind, Record, Status, LOG_LIMIT},
     files, shell,
     store::{clipped, err, now, AppResult, Store},
 };
@@ -100,7 +100,10 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
         session: record.session_id.as_deref(),
         delegation: record.delegation,
     };
+    // 准备 daemon 线程的时间也计入执行超时。
+    let started = Instant::now();
     let mut remote = None;
+    let mut fallback_reason = None;
     let (mut command, _temp) = match record.spec.kind {
         Kind::Shell => {
             let (cmd, temp) = shell::command(&store, &scope.id, &record.spec.command)?;
@@ -108,14 +111,15 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
         }
         Kind::Pi => (pi_command(&record, &scope.path)?, None),
         Kind::Codex => {
-            match codex.remote_address(store.config().codex_remote).await {
-                Ok(address) => remote = Some(address),
-                Err(reason) => eprintln!("Codex local selection: {reason}"),
+            if store.config().codex_remote {
+                match codex.prepare_remote(&record.request_id).await {
+                    Ok(thread) => remote = Some(thread),
+                    Err(reason) => fallback_reason = Some(reason),
+                }
             }
-            (codex.exec(&result_path, remote.as_deref())?, None)
+            (codex.exec(&result_path, remote.as_ref())?, None)
         }
     };
-    let started = Instant::now();
     let ChildOutcome {
         exit,
         forced,
@@ -127,34 +131,60 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
             return cancel_before_spawn(&store, id);
         }
         if record.spec.kind == Kind::Codex {
-            let mode = if remote.is_some() { "remote" } else { "local" };
-            eprintln!("Codex execution mode: {mode}");
-        }
-        let outcome = run_child(
-            &store,
-            &record,
-            &run_dir,
-            command,
-            remote.is_some(),
-            started,
-        )
-        .await?;
-        let Some(reason) = remote
-            .as_deref()
-            .and_then(|address| outcome.remote_startup_failure(address))
-        else {
-            break outcome;
-        };
-        if started.elapsed().as_secs() >= record.timeout_seconds {
-            break ChildOutcome {
-                forced: Some(Status::TimedOut),
-                ..outcome
+            let (mode, label) = if remote.is_some() {
+                (ExecutionMode::Remote, "remote")
+            } else {
+                (ExecutionMode::Local, "local")
             };
+            if let Some(reason) = &fallback_reason {
+                eprintln!("Codex remote fallback: {reason}");
+            }
+            executions::change(&store, id, |r| {
+                r.execution_mode = Some(mode);
+                r.fallback_reason = fallback_reason.take().map(|reason| clipped(&reason, 1000));
+                Ok(())
+            })?;
+            eprintln!("Codex execution mode: {label}");
         }
-        eprintln!("Codex remote fallback: {reason}");
+        let reason = match spawn_child(command, record.spec.kind) {
+            Ok(child) => {
+                let outcome =
+                    run_child(&store, &record, &run_dir, child, remote.is_some(), started).await?;
+                let Some(reason) = remote
+                    .as_ref()
+                    .and_then(|_| outcome.remote_startup_failure())
+                else {
+                    break outcome;
+                };
+                if started.elapsed().as_secs() >= record.timeout_seconds {
+                    break ChildOutcome {
+                        forced: Some(Status::TimedOut),
+                        ..outcome
+                    };
+                }
+                reason
+            }
+            Err(error) if remote.is_some() => format!("Codex 远程 CLI 启动失败：{error}"),
+            Err(error) => return Err(err(error)),
+        };
+        fallback_reason = Some(reason);
         remote = None;
         command = codex.exec(&result_path, None)?;
     };
+    #[cfg(unix)]
+    if let Some(thread) = remote
+        .as_ref()
+        .filter(|_| matches!(forced, Some(Status::Cancelled | Status::TimedOut)))
+    {
+        // 结束 CLI 只断开客户端，daemon 中的回合需另行中断。
+        let socket = thread.address.trim_start_matches("unix://");
+        if let Err(reason) =
+            crate::codex_remote::interrupt_running_turns(Path::new(socket), &thread.session_id)
+                .await
+        {
+            eprintln!("Codex remote interrupt failed: {reason}");
+        }
+    }
     #[cfg(unix)]
     let signal = {
         use std::os::unix::process::ExitStatusExt;
@@ -239,9 +269,10 @@ struct ChildOutcome {
 }
 
 impl ChildOutcome {
-    fn remote_startup_failure(&self, address: &str) -> Option<&'static str> {
-        // Once the CLI emits any JSONL, the daemon may have accepted a turn.
+    fn remote_startup_failure(&self) -> Option<String> {
+        // CLI 在请求 turn/start 前输出 thread.started。开始输出后可能已执行任务。
         if self.exit.success()
+            || self.exit.code().is_none()
             || self.forced.is_some()
             || self.capture_error.is_some()
             || self.out_state.lock().unwrap().bytes != 0
@@ -249,23 +280,24 @@ impl ChildOutcome {
             return None;
         }
         let stderr = self.err_state.lock().unwrap();
-        String::from_utf8_lossy(&stderr.tail)
-            .lines()
-            .find_map(|line| remote_startup_error(line, address))
+        let stderr = String::from_utf8_lossy(&stderr.tail);
+        // 保留 CLI 对正在运行的会话的保护，避免同时在本地续跑。
+        if stderr.contains("remote thread already has an active turn") {
+            return None;
+        }
+        Some(
+            stderr
+                .lines()
+                .find(|line| line.starts_with("Error: ") || line.starts_with("error: "))
+                .unwrap_or("Codex 远程 CLI 在会话启动前退出，请查看执行器日志")
+                .to_owned(),
+        )
     }
 }
 
-async fn run_child(
-    store: &Arc<Store>,
-    record: &Record,
-    run_dir: &Path,
-    mut command: Command,
-    remote: bool,
-    started: Instant,
-) -> AppResult<ChildOutcome> {
-    let id = record.run_id.as_str();
+fn spawn_child(mut command: Command, kind: Kind) -> std::io::Result<Child> {
     command
-        .stdin(if record.spec.kind == Kind::Codex {
+        .stdin(if kind == Kind::Codex {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -275,7 +307,18 @@ async fn run_child(
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command.spawn().map_err(err)?;
+    command.spawn()
+}
+
+async fn run_child(
+    store: &Arc<Store>,
+    record: &Record,
+    run_dir: &Path,
+    mut child: Child,
+    remote: bool,
+    started: Instant,
+) -> AppResult<ChildOutcome> {
+    let id = record.run_id.as_str();
     let pid = child.id();
     let _guard = ProcessGuard(pid);
     executions::change(store, id, |r| {
@@ -301,15 +344,7 @@ async fn run_child(
         None,
     ));
     let input = if let Some(mut stdin) = child.stdin.take() {
-        let mut prompt = match record.delegation {
-            Some(DelegationRole::Implement) => {
-                include_str!("../../skills/codex-delegate/assets/implement.md").to_owned()
-            }
-            Some(DelegationRole::Review) => {
-                include_str!("../../skills/codex-delegate/assets/review.md").to_owned()
-            }
-            None => String::new(),
-        };
+        let mut prompt = role_prompt(record.delegation).to_owned();
         if !prompt.is_empty() {
             prompt.push_str("\n\n");
         }
@@ -404,6 +439,11 @@ struct CodexInvocation<'a> {
     delegation: Option<DelegationRole>,
 }
 
+struct RemoteThread {
+    address: String,
+    session_id: String,
+}
+
 impl CodexInvocation<'_> {
     fn command(&self) -> AppResult<Command> {
         let mut command = Command::new(self.executable);
@@ -437,83 +477,88 @@ impl CodexInvocation<'_> {
         Ok(command)
     }
 
-    fn exec(&self, result: &Path, remote: Option<&str>) -> AppResult<Command> {
+    fn exec(&self, result: &Path, remote: Option<&RemoteThread>) -> AppResult<Command> {
         let mut command = self.command()?;
         command.arg("exec");
-        if remote.is_some() {
-            // The daemon has its own working directory. Send the authorized workspace explicitly.
-            command.arg("--cd").arg(self.workspace);
-        }
-        if let Some(session) = self.session {
-            command.arg("resume").arg(session);
-        }
-        if let Some(address) = remote {
-            command.args(["--remote", address]);
+        if let Some(thread) = remote {
+            command.args(["--remote", &thread.address, "resume", &thread.session_id]);
+        } else if let Some(session) = self.session {
+            // 本地续跑按 UUID 选中会话时会恢复历史目录，显式传入授权目录。
+            command
+                .arg("--cd")
+                .arg(self.workspace)
+                .arg("resume")
+                .arg(session);
         }
         command.args(["--json", "--skip-git-repo-check"]);
-        if self.delegation == Some(DelegationRole::Review) {
-            command.args([
-                "-c",
-                "approval_policy=\"never\"",
-                "-c",
-                "sandbox_mode=\"read-only\"",
-            ]);
-        } else {
+        if remote.is_none() {
+            // 实现和审查都用 yolo，与 remote 一致。
             command.arg("--dangerously-bypass-approvals-and-sandbox");
-        }
-        if self.delegation.is_some() {
-            command.args([
-                "-c",
-                "shell_environment_policy.set.CODEX_DELEGATE_WORKER=\"1\"",
-            ]);
-            command.env("CODEX_DELEGATE_WORKER", "1");
+            if self.delegation.is_some() {
+                command.args([
+                    "-c",
+                    "shell_environment_policy.set.CODEX_DELEGATE_WORKER=\"1\"",
+                ]);
+                command.env("CODEX_DELEGATE_WORKER", "1");
+            }
         }
         command.arg("--output-last-message").arg(result).arg("-");
         Ok(command)
     }
 
     #[cfg(unix)]
-    async fn remote_address(&self, enabled: bool) -> Result<String, &'static str> {
-        use std::os::unix::fs::FileTypeExt;
-
-        if !enabled {
-            return Err("disabled in Agent settings");
-        }
+    async fn prepare_remote(&self, request_id: &str) -> AppResult<RemoteThread> {
         if self
             .session
             .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
         {
-            return Err("remote resume requires a session UUID");
+            return Err("Codex 远程续跑需要 UUID 格式的会话 ID".into());
         }
-        let mut version = self.command().map_err(|_| "invalid Codex environment")?;
+        let socket = self.remote_socket().await?;
+        let session_id = crate::codex_remote::prepare_thread(
+            &socket,
+            self.workspace,
+            self.session,
+            request_id,
+            self.delegation,
+        )
+        .await?;
+        Ok(RemoteThread {
+            address: format!("unix://{}", socket.display()),
+            session_id,
+        })
+    }
+
+    #[cfg(unix)]
+    async fn remote_socket(&self) -> AppResult<PathBuf> {
+        use std::os::unix::fs::FileTypeExt;
+
+        let mut version = self.command()?;
         version.args(["app-server", "daemon", "version"]);
         let metadata: Value = probe_codex(version)
             .await
             .and_then(|output| serde_json::from_slice(&output).ok())
-            .ok_or("daemon version probe failed")?;
+            .ok_or("无法获取 Codex daemon 状态")?;
         if metadata["status"].as_str() != Some("running") {
-            return Err("app-server daemon is not running");
+            return Err("Codex daemon 未运行".into());
         }
         let socket = metadata["socketPath"]
             .as_str()
-            .filter(|path| Path::new(path).is_absolute())
-            .ok_or("daemon did not report an absolute socket path")?;
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .ok_or("Codex daemon 未返回绝对 socket 路径")?;
         if !tokio::fs::metadata(socket)
             .await
             .is_ok_and(|metadata| metadata.file_type().is_socket())
         {
-            return Err("daemon socket is unavailable");
+            return Err("Codex daemon socket 不可用".into());
         }
 
-        let mut help = self.command().map_err(|_| "invalid Codex environment")?;
-        help.arg("exec");
-        if self.session.is_some() {
-            help.arg("resume");
-        }
-        help.arg("--help");
+        let mut help = self.command()?;
+        help.args(["exec", "resume", "--help"]);
         let output = probe_codex(help)
             .await
-            .ok_or("Codex exec help probe failed")?;
+            .ok_or("无法检查 Codex exec resume 的参数")?;
         let help = String::from_utf8_lossy(&output);
         if [
             "--remote",
@@ -524,14 +569,14 @@ impl CodexInvocation<'_> {
         .iter()
         .any(|flag| !help.split_ascii_whitespace().any(|word| word == *flag))
         {
-            return Err("Codex exec help lacks the required remote options");
+            return Err("Codex exec resume 缺少远程执行所需的参数".into());
         }
-        Ok(format!("unix://{socket}"))
+        Ok(socket.to_owned())
     }
 
     #[cfg(not(unix))]
-    async fn remote_address(&self, _enabled: bool) -> Result<String, &'static str> {
-        Err("app-server daemon sockets require Unix")
+    async fn prepare_remote(&self, _request_id: &str) -> AppResult<RemoteThread> {
+        Err("Codex daemon socket 需要 Unix".into())
     }
 }
 
@@ -552,34 +597,6 @@ async fn probe_codex(mut command: Command) -> Option<Vec<u8>> {
         .ok()?;
     guard.0 = None;
     output.status.success().then_some(output.stdout)
-}
-
-fn remote_startup_error(line: &str, address: &str) -> Option<&'static str> {
-    if line.starts_with("error: unexpected argument '--remote'")
-        || line.starts_with("error: unexpected argument '--cd'")
-    {
-        return Some("CLI rejected the remote arguments");
-    }
-    let error = line.strip_prefix("Error: ")?;
-    if error.starts_with("--remote currently supports only ")
-        || error.starts_with("--remote supports prompt, ")
-        || error.starts_with("--remote does not support config override ")
-    {
-        return Some(
-            "CLI does not support the required workspace or permission options with --remote",
-        );
-    }
-    let endpoint = format!("remote app server at `{address}`");
-    [
-        "failed to connect to ",
-        "timed out connecting to ",
-        "failed to upgrade ",
-        "timed out upgrading ",
-    ]
-    .iter()
-    .filter_map(|prefix| error.strip_prefix(prefix))
-    .any(|rest| rest.starts_with(&endpoint))
-    .then_some("daemon connection failed before the session started")
 }
 
 async fn termination() {
@@ -792,8 +809,26 @@ fn event(store: &Store, id: &str, line: &[u8]) -> AppResult<()> {
 }
 /// The prompt Pi receives: the caller's request, its acceptance criteria and the reporting rules.
 /// It always starts with plain text so Pi never reads it as a flag or an `@file` reference.
+fn role_prompt(role: Option<DelegationRole>) -> &'static str {
+    match role {
+        Some(DelegationRole::Implement) => {
+            include_str!("../../skills/codex-delegate/assets/implement.md")
+        }
+        Some(DelegationRole::Review) => {
+            include_str!("../../skills/codex-delegate/assets/review.md")
+        }
+        None => "",
+    }
+}
+
 pub fn pi_prompt(record: &Record) -> String {
-    let mut prompt = String::from("任务：\n");
+    let mut prompt = String::new();
+    let role = role_prompt(record.delegation);
+    if !role.is_empty() {
+        prompt.push_str(role.trim_end());
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str("任务：\n");
     prompt.push_str(&record.spec.prompt);
     if !record.spec.acceptance_criteria.is_empty() {
         prompt.push_str(&format!(
@@ -893,7 +928,7 @@ mod codex_tests {
     }
 
     #[test]
-    fn codex_exec_arguments_keep_local_defaults_and_add_remote_workspace() {
+    fn codex_exec_arguments_keep_local_defaults_and_use_the_prepared_remote_session() {
         let codex = invocation();
         let result = Path::new(RESULT);
         let local = codex.exec(result, None).unwrap();
@@ -913,18 +948,25 @@ mod codex_tests {
                 "-",
             ]
         );
-        let remote = codex.exec(result, Some(SOCKET)).unwrap();
+        let thread = RemoteThread {
+            address: SOCKET.into(),
+            session_id: SESSION.into(),
+        };
         assert_eq!(
-            remote.as_std().get_args().collect::<Vec<_>>(),
+            codex
+                .exec(result, Some(&thread))
+                .unwrap()
+                .as_std()
+                .get_args()
+                .collect::<Vec<_>>(),
             [
                 "exec",
-                "--cd",
-                codex.workspace,
                 "--remote",
                 SOCKET,
+                "resume",
+                SESSION,
                 "--json",
                 "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
                 "--output-last-message",
                 RESULT,
                 "-",
@@ -933,13 +975,13 @@ mod codex_tests {
     }
 
     #[test]
-    fn codex_remote_resume_preserves_read_only_and_delegation_options() {
+    fn codex_local_resume_runs_review_with_full_access_and_delegation_options() {
         let codex = CodexInvocation {
             session: Some(SESSION),
             delegation: Some(DelegationRole::Review),
             ..invocation()
         };
-        let command = codex.exec(Path::new(RESULT), Some(SOCKET)).unwrap();
+        let command = codex.exec(Path::new(RESULT), None).unwrap();
         assert_eq!(
             command.as_std().get_args().collect::<Vec<_>>(),
             [
@@ -948,14 +990,9 @@ mod codex_tests {
                 codex.workspace,
                 "resume",
                 SESSION,
-                "--remote",
-                SOCKET,
                 "--json",
                 "--skip-git-repo-check",
-                "-c",
-                "approval_policy=\"never\"",
-                "-c",
-                "sandbox_mode=\"read-only\"",
+                "--dangerously-bypass-approvals-and-sandbox",
                 "-c",
                 "shell_environment_policy.set.CODEX_DELEGATE_WORKER=\"1\"",
                 "--output-last-message",
@@ -966,6 +1003,31 @@ mod codex_tests {
         assert!(command.as_std().get_envs().any(|(name, value)| {
             name == "CODEX_DELEGATE_WORKER" && value.is_some_and(|value| value == "1")
         }));
+
+        let remote = RemoteThread {
+            address: SOCKET.into(),
+            session_id: SESSION.into(),
+        };
+        assert_eq!(
+            codex
+                .exec(Path::new(RESULT), Some(&remote))
+                .unwrap()
+                .as_std()
+                .get_args()
+                .collect::<Vec<_>>(),
+            [
+                "exec",
+                "--remote",
+                SOCKET,
+                "resume",
+                SESSION,
+                "--json",
+                "--skip-git-repo-check",
+                "--output-last-message",
+                RESULT,
+                "-",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -988,6 +1050,7 @@ case "$*" in
         printf '%s\n' '--remote <ADDR>' '--json' '--skip-git-repo-check' '--output-last-message <FILE>'
         ;;
     "exec resume --help")
+        if test -f resume-remote; then printf '%s\n' '--remote <ADDR>'; fi
         printf '%s\n' '--json' '--skip-git-repo-check' '--output-last-message <FILE>'
         ;;
     *) exit 1 ;;
@@ -1006,29 +1069,22 @@ esac
             serde_json::json!({ "status": status, "socketPath": socket }).to_string()
         };
         fs::write(&version, metadata("running", &socket)).unwrap();
-        assert_eq!(
-            codex.remote_address(true).await.unwrap(),
-            format!("unix://{}", socket.display())
-        );
-        assert!(codex.remote_address(false).await.is_err());
-        let resume = CodexInvocation {
-            session: Some(SESSION),
-            ..codex
-        };
-        assert!(resume.remote_address(true).await.is_err());
+        assert!(codex.remote_socket().await.is_err());
+        fs::write(workspace.join("resume-remote"), "").unwrap();
+        assert_eq!(codex.remote_socket().await.unwrap(), socket);
 
         fs::write(&version, metadata("stopped", &socket)).unwrap();
-        assert!(codex.remote_address(true).await.is_err());
+        assert!(codex.remote_socket().await.is_err());
         fs::write(
             &version,
             metadata("running", &workspace.join("missing socket")),
         )
         .unwrap();
-        assert!(codex.remote_address(true).await.is_err());
+        assert!(codex.remote_socket().await.is_err());
         fs::write(&version, "invalid JSON").unwrap();
-        assert!(codex.remote_address(true).await.is_err());
+        assert!(codex.remote_socket().await.is_err());
         fs::remove_file(&version).unwrap();
-        assert!(codex.remote_address(true).await.is_err());
+        assert!(codex.remote_socket().await.is_err());
     }
 
     #[test]
@@ -1043,16 +1099,19 @@ esac
             })),
             capture_error: None,
         };
-        assert!(outcome.remote_startup_failure(SOCKET).is_some());
+        assert!(outcome.remote_startup_failure().is_some());
         let connection_error =
             format!("Error: failed to connect to remote app server at `{SOCKET}`: socket closed\n");
+        outcome.err_state.lock().unwrap().tail =
+            b"Error: remote thread already has an active turn\n".to_vec();
+        assert!(outcome.remote_startup_failure().is_none());
         outcome.err_state.lock().unwrap().tail = connection_error.into_bytes();
-        assert!(outcome.remote_startup_failure(SOCKET).is_some());
+        assert!(outcome.remote_startup_failure().is_some());
         outcome.forced = Some(Status::Cancelled);
-        assert!(outcome.remote_startup_failure(SOCKET).is_none());
+        assert!(outcome.remote_startup_failure().is_none());
         outcome.forced = None;
         outcome.out_state.lock().unwrap().bytes = 1;
-        assert!(outcome.remote_startup_failure(SOCKET).is_none());
+        assert!(outcome.remote_startup_failure().is_none());
     }
 }
 

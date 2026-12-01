@@ -7,7 +7,7 @@
 - 实现 brief 包含用户目标、已决定的方案、涉及路径、约束、回归范围和能实际运行的验收检查。把用户的最新决定带进去。
 - 审查 brief 写清审查对象和范围，给出已有验证，要求报告可定位、可复现的问题。实现后如需独立复审，用一个新会话。需要将方案审查或调查续成实现时，在同一个会话明确传 `delegation="implement"`。
 - 返工 brief 写清哪项验收失败、命令和相关输出、观察到的行为、需要改动的范围，以及应该保留的已有工作。明确告诉 Codex 调用者对上一轮建议的决定。
-- 需要只读沙箱审查时，使用支持 `delegation="review"` 的 CloudMCP。旧版 `codex_exec` 始终使用本机完整权限，可在 `prompt` 开头附上 [实现约束](../assets/implement.md) 或 [审查约束](../assets/review.md) 来传达角色要求。
+- 审查时使用支持 `delegation="review"` 的 CloudMCP；审查与实现都以完整权限运行，审查者不改文件由角色提示约束，调用方审查后核对 `git status`。旧版 `codex_exec` 始终使用本机完整权限，可在 `prompt` 开头附上 [实现约束](../assets/implement.md) 或 [审查约束](../assets/review.md) 来传达角色要求。
 
 ## 读取和修改文件
 
@@ -17,7 +17,7 @@
 ## 验证限制
 
 - `command_exec` 运行在目录沙箱里，清除继承环境并设置固定 `PATH`，用户目录安装的工具链（如 cargo）可能无法调用。临时文件使用工具分配的 `$TMPDIR`。
-- `delegation="review"` 的只读沙箱通常无法写构建目录（如 `target/`）和系统临时目录，`cargo test`、`cargo check` 会在加锁或建临时目录时失败。审查轮可做静态审查、只读类型检查、`rustfmt --check` 和 `git diff --check`。
+- `delegation="review"` 以完整权限运行，审查轮可以跑 `cargo test`、构建等写构建目录的检查；构建产物不算改动，源码改动才需当作审查意见处理。
 - 当前环境因工具链或沙箱限制无法运行的必要检查（包括 `cargo test` 等写入型检查），另发一轮 `delegation="implement"`，只运行指定检查，写入限于检查产生的构建和临时产物。结束后比对前后的工作树 diff、暂存区 diff 和相关未跟踪文件内容；也可请用户在本机运行。报告里区分“已实际运行”和“仅静态核对”。
 
 ## 等待、核实和重试
