@@ -111,6 +111,9 @@ pub struct Record {
     pub execution_mode: Option<ExecutionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    /// 启动时的实际权限；旧记录没有此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_access: Option<bool>,
     pub timeout_seconds: u64,
     pub created_at: String,
     pub updated_at: String,
@@ -350,7 +353,7 @@ pub fn view(store: &Store, scope: &Scope, r: &Record, detail: bool) -> Value {
         "acceptance_criteria":clipped(&privacy::text(&r.spec.acceptance_criteria),if detail{cap}else{600}),
         "verification_note":clipped(&privacy::text(&r.verification_note),if detail{cap}else{600}),
         "evidence_paths":r.evidence_paths,
-        "full_access":r.spec.kind.agent() && r.delegation!=Some(DelegationRole::Review),
+        "full_access":r.full_access.unwrap_or(r.spec.kind.agent() && !(r.spec.kind==Kind::Codex && r.delegation==Some(DelegationRole::Review))),
         "can_resume":r.spec.kind.agent() && r.session_id.is_some() && !r.status.active(),
     });
     if let Some(role) = r.delegation {
@@ -587,6 +590,7 @@ async fn launch(
         },
         execution_mode: None,
         fallback_reason: None,
+        full_access: None,
         timeout_seconds: timeout,
         created_at: timestamp.clone(),
         updated_at: timestamp.clone(),
@@ -900,6 +904,7 @@ mod tests {
             codex_path: "codex".into(),
             execution_mode: None,
             fallback_reason: None,
+            full_access: None,
             timeout_seconds: 60,
             created_at: now(),
             updated_at: now(),
@@ -970,6 +975,7 @@ mod tests {
             codex_path: "codex".into(),
             execution_mode: None,
             fallback_reason: None,
+            full_access: None,
             timeout_seconds: 60,
             created_at: timestamp.clone(),
             updated_at: timestamp.clone(),

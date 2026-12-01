@@ -120,6 +120,14 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
             (codex.exec(&result_path, remote.as_ref())?, None)
         }
     };
+    if record.spec.kind.agent() {
+        // 实现与审查都以完整权限运行，记录实际权限供 execution_get 显示。
+        executions::change(&store, id, |r| {
+            r.full_access = Some(true);
+            Ok(())
+        })?;
+    }
+    let mut spawned_at = 0;
     let ChildOutcome {
         exit,
         forced,
@@ -129,6 +137,10 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
     } = loop {
         if executions::load(&store, id)?.cancel_reason.is_some() {
             return cancel_before_spawn(&store, id);
+        }
+        if started.elapsed().as_secs() >= record.timeout_seconds {
+            // 准备 daemon 线程已用完时限，不再启动 CLI。
+            return timed_out_before_spawn(&store, id);
         }
         if record.spec.kind == Kind::Codex {
             let (mode, label) = if remote.is_some() {
@@ -146,6 +158,7 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
             })?;
             eprintln!("Codex execution mode: {label}");
         }
+        spawned_at = unix_seconds();
         let reason = match spawn_child(command, record.spec.kind) {
             Ok(child) => {
                 let outcome =
@@ -171,18 +184,26 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
         remote = None;
         command = codex.exec(&result_path, None)?;
     };
+    let mut interrupt_error: Option<String> = None;
     #[cfg(unix)]
     if let Some(thread) = remote
         .as_ref()
         .filter(|_| matches!(forced, Some(Status::Cancelled | Status::TimedOut)))
     {
-        // 结束 CLI 只断开客户端，daemon 中的回合需另行中断。
+        // 结束 CLI 只断开客户端，daemon 中的回合需另行中断；只中断本次 CLI 运行期间开始的回合。
         let socket = thread.address.trim_start_matches("unix://");
-        if let Err(reason) =
-            crate::codex_remote::interrupt_running_turns(Path::new(socket), &thread.session_id)
-                .await
+        if let Err(reason) = crate::codex_remote::interrupt_running_turns(
+            Path::new(socket),
+            &thread.session_id,
+            spawned_at.saturating_sub(1)..=unix_seconds(),
+        )
+        .await
         {
             eprintln!("Codex remote interrupt failed: {reason}");
+            interrupt_error = Some(format!(
+                "Codex daemon 中的回合可能仍在运行，中断失败：{}",
+                clipped(&reason, 600)
+            ));
         }
     }
     #[cfg(unix)]
@@ -240,6 +261,12 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
                 _ => format!("进程退出码 {:?}；请按需读取 stderr", exit.code()),
             });
         }
+        if let Some(warning) = interrupt_error.take() {
+            r.error = Some(match r.error.take() {
+                Some(error) => format!("{error}；{warning}"),
+                None => warning,
+            });
+        }
         Ok(())
     })?;
     store.audit(
@@ -247,6 +274,25 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
         &scope.name,
         final_record.status == Status::Succeeded,
     );
+    Ok(())
+}
+
+fn unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn timed_out_before_spawn(store: &Store, id: &str) -> AppResult<()> {
+    executions::change(store, id, |r| {
+        r.status = Status::TimedOut;
+        r.ended_at = Some(now());
+        r.error = Some(format!(
+            "准备执行时已达到本机执行时限 {} 秒，未启动进程",
+            r.timeout_seconds
+        ));
+        Ok(())
+    })?;
     Ok(())
 }
 

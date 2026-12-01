@@ -70,7 +70,11 @@ pub async fn prepare_thread(
 }
 
 /// 结束 CLI 进程不会停止 daemon 中的回合；取消或超时后中断该线程仍在进行的回合。
-pub async fn interrupt_running_turns(socket: &Path, thread: &str) -> AppResult<usize> {
+pub async fn interrupt_running_turns(
+    socket: &Path,
+    thread: &str,
+    started_within: std::ops::RangeInclusive<i64>,
+) -> AppResult<usize> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut rpc = Connection::open(socket).await?;
         let page = rpc
@@ -84,6 +88,12 @@ pub async fn interrupt_running_turns(socket: &Path, thread: &str) -> AppResult<u
             .into_iter()
             .flatten()
             .filter(|turn| turn["status"] == "inProgress")
+            // 没有开始时间的回合无法确认归属，按本次回合处理。
+            .filter(|turn| {
+                turn["startedAt"]
+                    .as_i64()
+                    .is_none_or(|t| started_within.contains(&t))
+            })
             .filter_map(|turn| turn["id"].as_str().map(str::to_owned))
             .collect();
         for turn in &running {
@@ -345,7 +355,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupt_stops_only_turns_still_in_progress() {
+    async fn interrupt_stops_only_this_runs_turns_still_in_progress() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("app.sock");
         let listener = UnixListener::bind(&path).unwrap();
@@ -356,8 +366,9 @@ mod tests {
             send(
                 &mut socket,
                 json!({"id": list["id"], "result": {"data": [
-                    {"id": "turn-new", "status": "inProgress"},
-                    {"id": "turn-old", "status": "completed"},
+                    {"id": "turn-other", "status": "inProgress", "startedAt": 200},
+                    {"id": "turn-new", "status": "inProgress", "startedAt": 150},
+                    {"id": "turn-old", "status": "completed", "startedAt": 50},
                 ]}}),
             )
             .await;
@@ -368,7 +379,7 @@ mod tests {
             );
             send(&mut socket, json!({"id": interrupt["id"], "result": {}})).await;
         };
-        let (count, ()) = tokio::join!(interrupt_running_turns(&path, SESSION), server);
+        let (count, ()) = tokio::join!(interrupt_running_turns(&path, SESSION, 100..=180), server);
         assert_eq!(count.unwrap(), 1);
     }
 
