@@ -120,13 +120,6 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
             (codex.exec(&result_path, remote.as_ref())?, None)
         }
     };
-    if record.spec.kind.agent() {
-        // 实现与审查都以完整权限运行，记录实际权限供 execution_get 显示。
-        executions::change(&store, id, |r| {
-            r.full_access = Some(true);
-            Ok(())
-        })?;
-    }
     let mut spawned_at = 0;
     let ChildOutcome {
         exit,
@@ -137,10 +130,6 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
     } = loop {
         if executions::load(&store, id)?.cancel_reason.is_some() {
             return cancel_before_spawn(&store, id);
-        }
-        if started.elapsed().as_secs() >= record.timeout_seconds {
-            // 准备 daemon 线程已用完时限，不再启动 CLI。
-            return timed_out_before_spawn(&store, id);
         }
         if record.spec.kind == Kind::Codex {
             let (mode, label) = if remote.is_some() {
@@ -158,9 +147,22 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
             })?;
             eprintln!("Codex execution mode: {label}");
         }
+        if started.elapsed().as_secs() >= record.timeout_seconds {
+            // 准备 daemon 线程已用完时限，紧贴启动前检查，不再启动 CLI。
+            timed_out_before_spawn(&store, id)?;
+            store.audit("execution.end", &scope.name, false);
+            return Ok(());
+        }
         spawned_at = unix_seconds();
         let reason = match spawn_child(command, record.spec.kind) {
             Ok(child) => {
+                if record.spec.kind.agent() {
+                    // 实现与审查都以完整权限运行，启动后记录实际权限供 execution_get 显示。
+                    executions::change(&store, id, |r| {
+                        r.full_access = Some(true);
+                        Ok(())
+                    })?;
+                }
                 let outcome =
                     run_child(&store, &record, &run_dir, child, remote.is_some(), started).await?;
                 let Some(reason) = remote
@@ -186,10 +188,11 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
     };
     let mut interrupt_error: Option<String> = None;
     #[cfg(unix)]
-    if let Some(thread) = remote
-        .as_ref()
-        .filter(|_| matches!(forced, Some(Status::Cancelled | Status::TimedOut)))
-    {
+    if let Some(thread) = remote.as_ref().filter(|_| {
+        use std::os::unix::process::ExitStatusExt;
+        // CLI 收到 SIGINT 后会自行中断回合并正常退出；只有被信号结束（如 3 秒后 SIGKILL）时才补发中断。
+        matches!(forced, Some(Status::Cancelled | Status::TimedOut)) && exit.signal().is_some()
+    }) {
         // 结束 CLI 只断开客户端，daemon 中的回合需另行中断；只中断本次 CLI 运行期间开始的回合。
         let socket = thread.address.trim_start_matches("unix://");
         if let Err(reason) = crate::codex_remote::interrupt_running_turns(

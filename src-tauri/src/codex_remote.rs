@@ -366,21 +366,26 @@ mod tests {
             send(
                 &mut socket,
                 json!({"id": list["id"], "result": {"data": [
-                    {"id": "turn-other", "status": "inProgress", "startedAt": 200},
-                    {"id": "turn-new", "status": "inProgress", "startedAt": 150},
-                    {"id": "turn-old", "status": "completed", "startedAt": 50},
+                    {"id": "turn-later", "status": "inProgress", "startedAt": 181},
+                    {"id": "turn-upper", "status": "inProgress", "startedAt": 180},
+                    {"id": "turn-done", "status": "completed", "startedAt": 150},
+                    {"id": "turn-unknown", "status": "inProgress"},
+                    {"id": "turn-lower", "status": "inProgress", "startedAt": 100},
+                    {"id": "turn-earlier", "status": "inProgress", "startedAt": 99},
                 ]}}),
             )
             .await;
-            let interrupt = request(&mut socket, "turn/interrupt").await;
-            assert_eq!(
-                interrupt["params"],
-                json!({"threadId": SESSION, "turnId": "turn-new"})
-            );
-            send(&mut socket, json!({"id": interrupt["id"], "result": {}})).await;
+            for expected in ["turn-upper", "turn-unknown", "turn-lower"] {
+                let interrupt = request(&mut socket, "turn/interrupt").await;
+                assert_eq!(
+                    interrupt["params"],
+                    json!({"threadId": SESSION, "turnId": expected})
+                );
+                send(&mut socket, json!({"id": interrupt["id"], "result": {}})).await;
+            }
         };
         let (count, ()) = tokio::join!(interrupt_running_turns(&path, SESSION, 100..=180), server);
-        assert_eq!(count.unwrap(), 1);
+        assert_eq!(count.unwrap(), 3);
     }
 
     #[tokio::test]

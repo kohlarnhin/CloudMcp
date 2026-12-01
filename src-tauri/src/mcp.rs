@@ -210,7 +210,7 @@ const PI_ON_REQUEST_NOTE: &str =
 const REVIEW_NOTE: &str = concat!(
     " Review required: after code changes pass checks, start a new run here with delegation=review to review this task's changes (a local commit or the uncommitted diff). ",
     "Use execution_wait for the review result before any push or release. ",
-    "Judge each finding yourself, fix accepted findings directly, rerun the checks, and report every rejected finding and its reason to the user."
+    "Judge each finding yourself, fix accepted findings following the default delegation (yourself when it is none), rerun the checks, and report every rejected finding and its reason to the user."
 );
 
 #[tool_router]
@@ -697,7 +697,7 @@ mod tests {
         assert!(
             note.contains("Use execution_wait for the review result before any push or release")
         );
-        assert!(note.contains("fix accepted findings directly, rerun the checks"));
+        assert!(note.contains("fix accepted findings following the default delegation"));
         assert!(note.contains("report every rejected finding and its reason to the user"));
 
         settings.codex_review = false;
