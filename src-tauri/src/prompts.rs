@@ -40,7 +40,9 @@ const REVIEW_HOW: &str = concat!(
     "ask each required reviewer to review this task's changes for bugs, regressions and missing tests, giving the goal: commit locally first and review that commit, or review the uncommitted diff. Wait for each result with execution_wait. ",
     "Reviewers run with full access and must not edit files; check git status afterwards and treat any edit as a finding to judge. ",
     "Judge each finding yourself. You may reject findings you disagree with. Fix accepted findings following the default delegation (yourself when it is none) and rerun the checks. ",
-    "Report the findings and fixes to the user, including every rejected finding and why you rejected it. Skip the review for work with no code changes."
+    "Whenever a round changed code, send it back to the same reviewer for a re-review: resume that reviewer's session_id with a new request_id, list the fixes and each rejected finding with its reason, and ask it to check the fixes and the new diff. ",
+    "Repeat until a round brings no finding you accept, at most 3 review rounds per reviewer; if accepted findings are still open after that, stop before any push or release and ask the user. ",
+    "Report the findings and fixes of every round to the user, including every rejected finding and why you rejected it. Skip the review for work with no code changes."
 );
 
 /// Each agent's review switch is independent; only the enabled ones are required.
@@ -203,8 +205,11 @@ mod tests {
         assert!(text.contains("Judge each finding yourself."));
         assert!(text.contains("You may reject findings you disagree with."));
         assert!(text.contains("Fix accepted findings following the default delegation"));
+        assert!(text.contains("send it back to the same reviewer for a re-review"));
+        assert!(text.contains("resume that reviewer's session_id with a new request_id"));
+        assert!(text.contains("at most 3 review rounds per reviewer"));
         assert!(text.contains(
-            "Report the findings and fixes to the user, including every rejected finding and why you rejected it."
+            "Report the findings and fixes of every round to the user, including every rejected finding and why you rejected it."
         ));
     }
 
