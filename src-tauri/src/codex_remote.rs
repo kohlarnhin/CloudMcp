@@ -70,13 +70,38 @@ pub async fn prepare_thread(
 }
 
 /// 结束 CLI 进程不会停止 daemon 中的回合；取消或超时后中断该线程仍在进行的回合。
+///
+/// `since` 为 CLI 启动时刻，`exited_at` 为 CLI 退出时刻（Unix 秒）。daemon 对同一线程的请求串行处理，
+/// 先发 `thread/read` 等 CLI 断开前已提交的 `turn/start` 处理完，再列出回合；窗口上界取 CLI 退出
+/// 与该读取返回两者中较晚的时刻，之后才开始的回合视为其他客户端的，不中断。
 pub async fn interrupt_running_turns(
     socket: &Path,
     thread: &str,
-    started_within: std::ops::RangeInclusive<i64>,
+    since: i64,
+    exited_at: i64,
+) -> AppResult<usize> {
+    interrupt_running_turns_with_clock(socket, thread, since, exited_at, || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(i64::MAX)
+    })
+    .await
+}
+
+async fn interrupt_running_turns_with_clock(
+    socket: &Path,
+    thread: &str,
+    since: i64,
+    exited_at: i64,
+    now: impl Fn() -> i64,
 ) -> AppResult<usize> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut rpc = Connection::open(socket).await?;
+        rpc.request("thread/read", json!({"threadId": thread}))
+            .await?;
+        let read_at = now();
+        let started_within = since..=exited_at.max(read_at);
         let page = rpc
             .request(
                 "thread/turns/list",
@@ -361,6 +386,9 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let server = async {
             let mut socket = initialize(listener).await;
+            let read = request(&mut socket, "thread/read").await;
+            assert_eq!(read["params"]["threadId"], SESSION);
+            send(&mut socket, json!({"id": read["id"], "result": {}})).await;
             let list = request(&mut socket, "thread/turns/list").await;
             assert_eq!(list["params"]["threadId"], SESSION);
             send(
@@ -384,7 +412,11 @@ mod tests {
                 send(&mut socket, json!({"id": interrupt["id"], "result": {}})).await;
             }
         };
-        let (count, ()) = tokio::join!(interrupt_running_turns(&path, SESSION, 100..=180), server);
+        // CLI 在 170 秒退出，thread/read 在 180 秒返回：上界取较晚的 180。
+        let (count, ()) = tokio::join!(
+            interrupt_running_turns_with_clock(&path, SESSION, 100, 170, || 180),
+            server
+        );
         assert_eq!(count.unwrap(), 3);
     }
 

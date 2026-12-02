@@ -188,16 +188,13 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
         matches!(forced, Some(Status::Cancelled | Status::TimedOut))
     }) {
         // 结束 CLI 只断开客户端，daemon 中的回合需另行中断；只中断本次 CLI 运行期间开始的回合。
-        // CLI 自己发 turn/start，拿不到 turnId。CLI 断开前已提交的 turn/start 仍会在 daemon 中稍后开始，
-        // 所以先等 1 秒再查：新建线程只属于本次执行，不设上界；续跑已有线程时上界取 CLI 退出后 2 秒，
-        // 尽量不误中断之后其他客户端开始的回合。
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let upper = if thread.fresh { i64::MAX } else { exited_at + 2 };
+        // CLI 自己发 turn/start，拿不到 turnId；按开始时间窗口确认归属，见 interrupt_running_turns。
         let socket = thread.address.trim_start_matches("unix://");
         if let Err(reason) = crate::codex_remote::interrupt_running_turns(
             Path::new(socket),
             &thread.session_id,
-            spawned_at.saturating_sub(1)..=upper,
+            spawned_at.saturating_sub(1),
+            exited_at,
         )
         .await
         {
@@ -498,8 +495,6 @@ struct CodexInvocation<'a> {
 struct RemoteThread {
     address: String,
     session_id: String,
-    /// 本次执行新建的线程只有本次 CLI 会在其中开始回合。
-    fresh: bool,
 }
 
 impl CodexInvocation<'_> {
@@ -584,7 +579,6 @@ impl CodexInvocation<'_> {
         Ok(RemoteThread {
             address: format!("unix://{}", socket.display()),
             session_id,
-            fresh: self.session.is_none(),
         })
     }
 
@@ -1010,7 +1004,6 @@ mod codex_tests {
         let thread = RemoteThread {
             address: SOCKET.into(),
             session_id: SESSION.into(),
-            fresh: false,
         };
         assert_eq!(
             codex
@@ -1067,7 +1060,6 @@ mod codex_tests {
         let remote = RemoteThread {
             address: SOCKET.into(),
             session_id: SESSION.into(),
-            fresh: false,
         };
         assert_eq!(
             codex
