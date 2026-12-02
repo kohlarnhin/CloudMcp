@@ -100,12 +100,19 @@ async fn interrupt_running_turns_with_clock(
         let mut rpc = Connection::open(socket).await?;
         rpc.request("thread/read", json!({"threadId": thread}))
             .await?;
-        // turn/start 返回后回合可能稍晚才出现在列表里：上界多留 2 秒，查不到时间隔 700 ms 复查两次。
+        // turn/start 返回后回合可能稍晚才出现在列表里：上界多留 2 秒；查不到时在 thread/read
+        // 返回后 1.5 秒内复查，列表查询慢时过了这段时间就不再复查。
         let started_within = since..=exited_at.max(now()) + 2;
+        let recheck_until = tokio::time::Instant::now() + Duration::from_millis(1500);
         let mut running: Vec<String> = Vec::new();
         for attempt in 0..3 {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                let remaining =
+                    recheck_until.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(remaining.min(Duration::from_millis(700))).await;
             }
             let page = rpc
                 .request(
