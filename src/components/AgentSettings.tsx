@@ -82,7 +82,7 @@ export function AgentSettings({ data, refresh, onSaved }: { data: Snapshot; refr
       <p className="text-sm font-medium">完成后让 {agentNames[agent]} 审查</p>
       <p id={`${agent}-review-help`} className="settings-help">
         开启后，代码改完且检查通过时，调用方须在推送或发布前请 {agentNames[agent]} 审查本次任务的改动（可先本地提交再审查该提交）{note}，不论默认委派是谁。
-        调用方逐条决定是否采纳，按默认委派修复采纳的问题并复跑检查，再交回同一审查会话复审，直到没有要采纳的问题（最多 3 轮，仍未解决就停下问你），向用户逐条说明每轮的修复和拒绝的意见及理由。
+        审查只是建议：调用方逐条决定是否采纳，有权驳回不认可的意见并向你说明理由，绝不为了过审而改代码。采纳的问题无需你批准，按默认委派修复并复跑检查，再交回同一审查会话复审，直到没有要采纳的问题（最多 3 轮，仍未解决就停下问你）。审查全部通过且没有驳回的意见时，调用方按任务自行提交、推送或发布；有驳回的意见时，先向你逐条说明理由，不自行推送或发布。
       </p>
     </div>
     <Switch checked={agents[`${agent}_review`]} disabled={saving} aria-label={`完成后让 ${agentNames[agent]} 审查`}

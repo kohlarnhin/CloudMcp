@@ -39,9 +39,13 @@ const REVIEW_HOW: &str = concat!(
     "Once the changes are complete (yours or a delegated agent's) and the checks pass, and before any push or release, ",
     "ask each required reviewer to review this task's changes for bugs, regressions and missing tests, giving the goal: commit locally first and review that commit, or review the uncommitted diff. Wait for each result with execution_wait. ",
     "Reviewers run with full access and must not edit files; check git status afterwards and treat any edit as a finding to judge. ",
-    "Judge each finding yourself. You may reject findings you disagree with. Fix accepted findings following the default delegation (yourself when it is none) and rerun the checks. ",
+    "Judge each finding yourself; the reviewer advises and you decide. You have the right to reject any finding you disagree with: do not change the code for it, and give the user your reason. ",
+    "Never change code just to pass the review: change it only for a real problem you have confirmed yourself, not to satisfy the reviewer or end the loop. A rejected finding the reviewer raises again without new evidence stays rejected. ",
+    "Fix accepted findings following the default delegation (yourself when it is none) and rerun the checks; accepted fixes need no approval from the user. ",
     "Whenever a round changed code, send it back to the same reviewer for a re-review: resume that reviewer's session_id with a new request_id, list the fixes and each rejected finding with its reason, and ask it to check the fixes and the new diff. ",
     "Repeat until a round brings no finding you accept, at most 3 review rounds per reviewer; if accepted findings are still open after that, stop before any push or release and ask the user. ",
+    "When the review ends with no open finding and nothing rejected, go on with the commit, push or release the task calls for without asking the user. ",
+    "When any finding was rejected, do not push or release on your own: report the rejected findings and your reasons to the user and wait for them. ",
     "Report the findings and fixes of every round to the user, including every rejected finding and why you rejected it. Skip the review for work with no code changes."
 );
 
@@ -202,8 +206,15 @@ mod tests {
         }
         let text = appendix(&config);
         assert!(text.contains("before any push or release, ask each required reviewer"));
-        assert!(text.contains("Judge each finding yourself."));
-        assert!(text.contains("You may reject findings you disagree with."));
+        assert!(text.contains("Judge each finding yourself; the reviewer advises and you decide."));
+        assert!(text.contains("You have the right to reject any finding you disagree with"));
+        assert!(text.contains("Never change code just to pass the review"));
+        assert!(text.contains("stays rejected"));
+        assert!(text.contains("accepted fixes need no approval from the user"));
+        assert!(text.contains(
+            "no open finding and nothing rejected, go on with the commit, push or release"
+        ));
+        assert!(text.contains("When any finding was rejected, do not push or release on your own"));
         assert!(text.contains("Fix accepted findings following the default delegation"));
         assert!(text.contains("send it back to the same reviewer for a re-review"));
         assert!(text.contains("resume that reviewer's session_id with a new request_id"));
