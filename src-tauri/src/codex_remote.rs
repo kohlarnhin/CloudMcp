@@ -100,27 +100,36 @@ async fn interrupt_running_turns_with_clock(
         let mut rpc = Connection::open(socket).await?;
         rpc.request("thread/read", json!({"threadId": thread}))
             .await?;
-        let read_at = now();
-        let started_within = since..=exited_at.max(read_at);
-        let page = rpc
-            .request(
-                "thread/turns/list",
-                json!({"threadId": thread, "limit": 10, "itemsView": "notLoaded"}),
-            )
-            .await?;
-        let running: Vec<String> = page["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|turn| turn["status"] == "inProgress")
-            // 没有开始时间的回合无法确认归属，按本次回合处理。
-            .filter(|turn| {
-                turn["startedAt"]
-                    .as_i64()
-                    .is_none_or(|t| started_within.contains(&t))
-            })
-            .filter_map(|turn| turn["id"].as_str().map(str::to_owned))
-            .collect();
+        // turn/start 返回后回合可能稍晚才出现在列表里：上界多留 2 秒，查不到时间隔 700 ms 复查两次。
+        let started_within = since..=exited_at.max(now()) + 2;
+        let mut running: Vec<String> = Vec::new();
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+            let page = rpc
+                .request(
+                    "thread/turns/list",
+                    json!({"threadId": thread, "limit": 10, "itemsView": "notLoaded"}),
+                )
+                .await?;
+            running = page["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|turn| turn["status"] == "inProgress")
+                // 没有开始时间的回合无法确认归属，按本次回合处理。
+                .filter(|turn| {
+                    turn["startedAt"]
+                        .as_i64()
+                        .is_none_or(|t| started_within.contains(&t))
+                })
+                .filter_map(|turn| turn["id"].as_str().map(str::to_owned))
+                .collect();
+            if !running.is_empty() {
+                break;
+            }
+        }
         for turn in &running {
             rpc.request(
                 "turn/interrupt",
@@ -412,9 +421,9 @@ mod tests {
                 send(&mut socket, json!({"id": interrupt["id"], "result": {}})).await;
             }
         };
-        // CLI 在 170 秒退出，thread/read 在 180 秒返回：上界取较晚的 180。
+        // CLI 在 170 秒退出，thread/read 在 178 秒返回：上界取较晚者再加 2 秒，即 180。
         let (count, ()) = tokio::join!(
-            interrupt_running_turns_with_clock(&path, SESSION, 100, 170, || 180),
+            interrupt_running_turns_with_clock(&path, SESSION, 100, 170, || 178),
             server
         );
         assert_eq!(count.unwrap(), 3);
