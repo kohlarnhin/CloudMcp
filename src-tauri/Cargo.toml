@@ -9,15 +9,28 @@ rust-version = "1.88"
 name = "cloudmcp_lib"
 crate-type = ["lib", "cdylib", "staticlib"]
 
+[features]
+default = ["desktop"]
+# The macOS desktop app. Building with --no-default-features gives the headless `cloudmcp` CLI
+# for Linux servers, with no Tauri, WebKit or GTK dependency.
+desktop = [
+  "dep:tauri",
+  "dep:tauri-build",
+  "dep:tauri-plugin-dialog",
+  "dep:tauri-plugin-clipboard-manager",
+  "dep:tauri-plugin-updater",
+  "dep:tauri-plugin-process",
+]
+
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = [], optional = true }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
-tauri-plugin-clipboard-manager = "2"
-tauri-plugin-updater = "2"
-tauri-plugin-process = "2"
+tauri = { version = "2", features = [], optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-clipboard-manager = { version = "2", optional = true }
+tauri-plugin-updater = { version = "2", optional = true }
+tauri-plugin-process = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"

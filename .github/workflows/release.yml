@@ -1,4 +1,4 @@
-name: macOS Release
+name: Release
 
 on:
   push:
@@ -108,9 +108,58 @@ jobs:
           overwrite: true
           retention-days: 7
 
+  linux:
+    name: Build Linux CLI (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    env:
+      RUST_TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      ARCH: ${{ matrix.arch }}
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add "$RUST_TARGET"
+      - name: Build static CLI without the desktop app
+        run: |
+          cd src-tauri
+          cargo build --release --locked --no-default-features --target "$RUST_TARGET"
+      - name: Verify and package
+        run: |
+          binary="src-tauri/target/$RUST_TARGET/release/cloudmcp"
+          file "$binary" | grep -q 'statically linked'
+          test "$("$binary" version)" = "cloudmcp $GITHUB_REF_NAME"
+          "$binary" --data-dir "$RUNNER_TEMP/cloudmcp-data" status
+          name="cloudmcp_${GITHUB_REF_NAME}_linux_${ARCH}"
+          mkdir -p "$RUNNER_TEMP/$name" "$RUNNER_TEMP/cloudmcp-release"
+          cp "$binary" README.md "$RUNNER_TEMP/$name/"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/cloudmcp-release/$name.tar.gz" "$name"
+          (cd "$RUNNER_TEMP/cloudmcp-release" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloudmcp-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/cloudmcp-release/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 7
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -123,7 +172,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: cloudmcp-macos-*
+          pattern: cloudmcp-*
           path: release
           merge-multiple: true
       - name: Generate updater manifest
@@ -170,6 +219,8 @@ jobs:
           - 安装包已内置 cloudflared，可直接使用临时隧道。
 
           DMG 使用 macOS 临时签名。首次打开时，可能需要在「系统设置 → 隐私与安全性」确认运行。
+
+          Linux 服务器（无界面）下载 `cloudmcp_<版本>_linux_x86_64.tar.gz` 或 `_linux_aarch64.tar.gz`，静态编译，解压即用，详见 README 的「Linux 服务器」。
           NOTES
           } | sed 's/^          //' > release-body.md
           if [[ "$draft" != true ]]; then
@@ -181,6 +232,8 @@ jobs:
           for arch in aarch64 x86_64; do
             prefix="release/CloudMCP_${tag}_${arch}"
             assets+=("$prefix.dmg" "$prefix.app.tar.gz" "$prefix.app.tar.gz.sig")
+            linux="release/cloudmcp_${tag}_linux_${arch}.tar.gz"
+            assets+=("$linux" "$linux.sha256")
           done
           gh release upload "$tag" "${assets[@]}" --clobber
           gh release edit "$tag" --draft=false

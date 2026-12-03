@@ -18,7 +18,15 @@ fn main() {
             eprintln!("{}", error);
             std::process::exit(1);
         }
-    } else {
+    } else if cfg!(feature = "desktop")
+        && !args
+            .first()
+            .is_some_and(|arg| cloudmcp_lib::cli::is_command(arg))
+    {
+        #[cfg(feature = "desktop")]
         cloudmcp_lib::run();
+    } else if let Err(error) = cloudmcp_lib::cli::run(args) {
+        eprintln!("{error}");
+        std::process::exit(1);
     }
 }

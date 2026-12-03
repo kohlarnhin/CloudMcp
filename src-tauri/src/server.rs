@@ -69,7 +69,7 @@ pub async fn start(store: Arc<Store>) -> AppResult<()> {
         live.server_id = Some(generation.clone());
     }
     store.audit("server.start", &format!("127.0.0.1:{port}"), true);
-    tauri::async_runtime::spawn(async move {
+    crate::rt::spawn(async move {
         if let Err(e) = axum::serve(listener, router)
             .with_graceful_shutdown(cancel.cancelled_owned())
             .await

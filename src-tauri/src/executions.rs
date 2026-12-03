@@ -448,8 +448,8 @@ pub async fn wait(store: Arc<Store>, p: WaitArgs) -> AppResult<Value> {
     }
 }
 pub async fn command(store: Arc<Store>, p: CommandArgs) -> AppResult<Value> {
-    if !cfg!(target_os = "macos") {
-        return Err("直接命令执行当前仅支持 macOS 的系统沙箱".into());
+    if !crate::shell::SUPPORTED {
+        return Err("直接命令执行当前仅支持 macOS 与 Linux".into());
     }
     if p.command.trim().is_empty() || p.command.len() > 16000 {
         return Err("命令不能为空且不能超过 16 KB".into());

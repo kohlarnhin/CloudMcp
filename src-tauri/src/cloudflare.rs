@@ -42,7 +42,7 @@ pub fn managed_tunnel_id(store: &Store, tunnel_name: &str) -> Option<String> {
     value["TunnelID"].as_str().map(str::to_owned)
 }
 
-fn private_dir(path: &Path) -> AppResult<()> {
+pub(crate) fn private_dir(path: &Path) -> AppResult<()> {
     std::fs::create_dir_all(path).map_err(err)?;
     #[cfg(unix)]
     {
@@ -52,7 +52,7 @@ fn private_dir(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
-fn cloudflared(store: &Store) -> Command {
+pub(crate) fn cloudflared(store: &Store) -> Command {
     let mut cmd = Command::new(tunnel::executable(&store.config().cloudflared_path));
     cmd.env("HOME", home(store))
         .env_remove("TUNNEL_ORIGIN_CERT")

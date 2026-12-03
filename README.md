@@ -225,4 +225,23 @@ cloudmcp --headless /path/to/cloudmcp.json
 
 省略 token 时使用此数据目录中已保存的令牌，首次启动会生成令牌。directories 也兼容路径字符串，支持显式 name；用于在本机添加授权，不会自动撤销其他授权。服务只监听回环地址，公网访问可单独运行 cloudflared。
 
-当前验证的构建平台为 macOS；其他平台需具备其 Tauri 编译与运行依赖，尚未做部署验证。
+## Linux 服务器
+
+Linux 版是不含界面的 `cloudmcp` 命令行，静态编译（musl），x86_64（amd64）和 aarch64（arm64）各一个包，不依赖 WebKit/GTK。从 Release 下载 `cloudmcp_<版本>_linux_<架构>.tar.gz`，解压后放到 PATH 中：
+
+```sh
+tar xzf cloudmcp_*_linux_$(uname -m).tar.gz
+sudo install cloudmcp_*/cloudmcp /usr/local/bin/
+cloudmcp dir add ~/projects/app --name app   # 授权目录
+cloudmcp token                               # MCP 访问令牌
+cloudmcp tunnel login                        # 打印授权链接，在任意设备的浏览器打开
+cloudmcp tunnel setup linux.example.com      # 固定隧道与 DNS
+cloudmcp service install                     # systemd 用户服务，开机常驻
+systemctl --user enable --now cloudmcp
+```
+
+其余命令：`cloudmcp status`、`cloudmcp serve [--config FILE] [--tunnel]`、`cloudmcp config get|set KEY VALUE`、`cloudmcp dir list|rm`、`cloudmcp token --rotate`。数据目录默认 `~/.local/share/dev.cloudmcp.desktop`，可用 `--data-dir` 或 `CLOUDMCP_DATA_DIR` 指定。服务运行中改动设置，需重启服务生效。
+
+cloudflared 需自行安装（发行版包或 Cloudflare 官方包）。Linux 上的 `command_exec` 以服务用户身份在授权目录中运行，尚无系统沙箱，建议用专用账户运行服务。
+
+本地构建：`cd src-tauri && cargo build --release --no-default-features`；默认特性 `desktop` 构建 macOS 桌面应用。

@@ -13,6 +13,7 @@ pub fn terminate(pid: Option<u32>) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn apple_developer_paths() -> Option<(PathBuf, PathBuf)> {
     // Match the system toolchain selected in the command's cleared environment.
     let output = std::process::Command::new("/usr/bin/xcode-select")
@@ -42,8 +43,8 @@ pub fn command(
     workspace: &str,
     command: &str,
 ) -> AppResult<(Command, tempfile::TempDir)> {
-    if !cfg!(target_os = "macos") {
-        return Err("直接命令执行当前仅支持 macOS 的系统沙箱".into());
+    if !SUPPORTED {
+        return Err("直接命令执行当前仅支持 macOS 与 Linux".into());
     }
     if command.trim().is_empty() || command.len() > 16000 {
         return Err("命令不能为空且不能超过 16 KB".into());
@@ -51,87 +52,145 @@ pub fn command(
     let scope = store.scope(workspace)?;
     files::root(store, &scope.id)?;
     let temp = tempfile::tempdir().map_err(err)?;
-    let mut profile = "(version 1)\n(deny default)\n(allow process-exec process-fork sysctl-read mach-lookup)\n(allow signal process-info* (target same-sandbox))\n(allow file-read-metadata)\n(allow file-read* (literal \"/\"))\n(allow file-write-data (literal \"/dev/null\"))\n(allow network*)\n".to_owned();
-    let mut cmd = Command::new("/usr/bin/sandbox-exec");
-    for path in [
-        "/System",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/Library/Apple",
-        "/Library/Frameworks",
-        "/opt/homebrew",
-        "/private/etc",
-        "/dev",
-    ] {
-        profile.push_str(&format!("(allow file-read* (subpath \"{path}\"))\n"));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let cmd = linux_command(&scope.path, command, temp.path());
+        return Ok((cmd, temp));
     }
-    if let Some((developer, tools)) = apple_developer_paths() {
-        cmd.arg("-D")
-            .arg(format!("APPLE_DEVELOPER_DIR={}", developer.display()))
-            .arg("-D")
-            .arg(format!("APPLE_DEVELOPER_USR={}", tools.display()));
-        // Apple's /usr/bin/git uses xcrun, which reads the selected developer directory and its SDKs.
-        profile.push_str(
-            "(allow file-read* (subpath (param \"APPLE_DEVELOPER_DIR\")))\n\
+    #[cfg(target_os = "macos")]
+    {
+        let mut profile = "(version 1)\n(deny default)\n(allow process-exec process-fork sysctl-read mach-lookup)\n(allow signal process-info* (target same-sandbox))\n(allow file-read-metadata)\n(allow file-read* (literal \"/\"))\n(allow file-write-data (literal \"/dev/null\"))\n(allow network*)\n".to_owned();
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        for path in [
+            "/System",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/Library/Apple",
+            "/Library/Frameworks",
+            "/opt/homebrew",
+            "/private/etc",
+            "/dev",
+        ] {
+            profile.push_str(&format!("(allow file-read* (subpath \"{path}\"))\n"));
+        }
+        if let Some((developer, tools)) = apple_developer_paths() {
+            cmd.arg("-D")
+                .arg(format!("APPLE_DEVELOPER_DIR={}", developer.display()))
+                .arg("-D")
+                .arg(format!("APPLE_DEVELOPER_USR={}", tools.display()));
+            // Apple's /usr/bin/git uses xcrun, which reads the selected developer directory and its SDKs.
+            profile.push_str(
+                "(allow file-read* (subpath (param \"APPLE_DEVELOPER_DIR\")))\n\
              (allow file-read* (subpath (param \"APPLE_DEVELOPER_USR\")))\n\
              (allow file-read* (subpath \"/private/var/db/xcode_select_link\"))\n\
              (allow file-read* (subpath \"/private/var/select\"))\n",
-        );
-    }
-    let scopes = store.scopes()?;
-    for (index, root) in scopes.iter().enumerate() {
-        let path = Path::new(&root.path);
-        if path.canonicalize().map_err(err)? != path {
-            return Err("授权目录路径已改变，请在本机重新授权".into());
+            );
         }
-        cmd.args(["-D", &format!("ROOT_{index}={}", root.path)]);
-        profile.push_str(&format!(
-            "(allow file-read* file-write* (subpath (param \"ROOT_{index}\")))\n"
-        ));
-        profile.push_str(&format!(
-            "(deny file-write-unlink (literal (param \"ROOT_{index}\")))\n"
-        ));
+        let scopes = store.scopes()?;
+        for (index, root) in scopes.iter().enumerate() {
+            let path = Path::new(&root.path);
+            if path.canonicalize().map_err(err)? != path {
+                return Err("授权目录路径已改变，请在本机重新授权".into());
+            }
+            cmd.args(["-D", &format!("ROOT_{index}={}", root.path)]);
+            profile.push_str(&format!(
+                "(allow file-read* file-write* (subpath (param \"ROOT_{index}\")))\n"
+            ));
+            profile.push_str(&format!(
+                "(deny file-write-unlink (literal (param \"ROOT_{index}\")))\n"
+            ));
+        }
+        // The disk workspace covers CloudMCP's data directory and the user's exclusions; keep them out
+        // of reach. Later rules win in a sandbox profile, so these denies override the allows above.
+        let hidden = store
+            .hidden_dirs()
+            .into_iter()
+            .filter(|d| scopes.iter().any(|s| d.starts_with(&s.path)));
+        for (index, dir) in hidden.enumerate() {
+            cmd.args(["-D", &format!("HIDDEN_{index}={}", dir.display())]);
+            profile.push_str(&format!(
+                "(deny file-read* file-write* (subpath (param \"HIDDEN_{index}\")))\n"
+            ));
+        }
+        cmd.args([
+            "-D",
+            &format!(
+                "COMMAND_TMP={}",
+                temp.path().canonicalize().map_err(err)?.display()
+            ),
+        ]);
+        profile.push_str("(allow file-read* file-write* (subpath (param \"COMMAND_TMP\")))\n");
+        // Every local agent choice gets the developer toolchain: remote callers commit and push with
+        // command_exec even when Codex or Pi does the implementation work.
+        let toolchain = toolchain_access(&mut cmd, &mut profile);
+        cmd.args(["-p", &profile, "/bin/sh", "-c", command])
+            .env_clear()
+            .env("TMPDIR", temp.path())
+            .env("LANG", "en_US.UTF-8")
+            .current_dir(&scope.path);
+        cmd.env("HOME", &toolchain.home)
+            .env("PATH", &toolchain.path);
+        for (key, value) in toolchain.env {
+            cmd.env(key, value);
+        }
+        Ok((cmd, temp))
     }
-    // The disk workspace covers CloudMCP's data directory and the user's exclusions; keep them out
-    // of reach. Later rules win in a sandbox profile, so these denies override the allows above.
-    let hidden = store
-        .hidden_dirs()
-        .into_iter()
-        .filter(|d| scopes.iter().any(|s| d.starts_with(&s.path)));
-    for (index, dir) in hidden.enumerate() {
-        cmd.args(["-D", &format!("HIDDEN_{index}={}", dir.display())]);
-        profile.push_str(&format!(
-            "(deny file-read* file-write* (subpath (param \"HIDDEN_{index}\")))\n"
-        ));
-    }
-    cmd.args([
-        "-D",
-        &format!(
-            "COMMAND_TMP={}",
-            temp.path().canonicalize().map_err(err)?.display()
-        ),
-    ]);
-    profile.push_str("(allow file-read* file-write* (subpath (param \"COMMAND_TMP\")))\n");
-    // Every local agent choice gets the developer toolchain: remote callers commit and push with
-    // command_exec even when Codex or Pi does the implementation work.
-    let toolchain = toolchain_access(&mut cmd, &mut profile);
-    cmd.args(["-p", &profile, "/bin/sh", "-c", command])
-        .env_clear()
-        .env("TMPDIR", temp.path())
-        .env("LANG", "en_US.UTF-8")
-        .current_dir(&scope.path);
-    cmd.env("HOME", &toolchain.home)
-        .env("PATH", &toolchain.path);
-    for (key, value) in toolchain.env {
-        cmd.env(key, value);
-    }
-    Ok((cmd, temp))
 }
 
+/// Platforms with a direct command runner.
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+
+/// Linux servers run commands as the service user in the authorized directory, with a cleared
+/// environment like macOS. There is no system sandbox yet: writes are limited by the service
+/// user's own permissions, so run the CLI under a dedicated account.
+#[cfg(not(target_os = "macos"))]
+fn linux_command(dir: &str, command: &str, temp: &Path) -> Command {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let path = [
+        ".cargo/bin",
+        ".local/bin",
+        ".bun/bin",
+        ".volta/bin",
+        ".local/share/pnpm",
+    ]
+    .iter()
+    .map(|rel| home.join(rel))
+    .filter(|p| p.is_dir())
+    .map(|p| p.to_string_lossy().into_owned())
+    .chain(["/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned()])
+    .collect::<Vec<_>>()
+    .join(":");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", command])
+        .env_clear()
+        .env("TMPDIR", temp)
+        .env(
+            "LANG",
+            std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".into()),
+        )
+        .env("HOME", &home)
+        .env("PATH", path)
+        .current_dir(dir);
+    for key in [
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "SSH_AUTH_SOCK",
+        "XDG_RUNTIME_DIR",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd
+}
+
+#[cfg(target_os = "macos")]
 const BASE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Read-only toolchain locations, relative to the user's home directory.
+#[cfg(target_os = "macos")]
 const HOME_READ: &[&str] = &[
     ".gitconfig",
     ".gitignore_global",
@@ -147,6 +206,7 @@ const HOME_READ: &[&str] = &[
     "Library/Application Support/fnm",
 ];
 /// Toolchain homes and caches that builds update, relative to the user's home directory.
+#[cfg(target_os = "macos")]
 const HOME_WRITE: &[&str] = &[
     ".cargo",
     ".rustup",
@@ -162,6 +222,7 @@ const HOME_WRITE: &[&str] = &[
     "Library/Caches",
 ];
 /// Toolchain bin directories placed before the base PATH, relative to the user's home directory.
+#[cfg(target_os = "macos")]
 const HOME_BIN: &[&str] = &[
     ".cargo/bin",
     ".local/bin",
@@ -170,12 +231,14 @@ const HOME_BIN: &[&str] = &[
     ".volta/bin",
 ];
 
+#[cfg(target_os = "macos")]
 struct Toolchain {
     home: PathBuf,
     path: String,
     env: Vec<(&'static str, String)>,
 }
 
+#[cfg(target_os = "macos")]
 fn darwin_dir(name: libc::c_int) -> Option<PathBuf> {
     let mut buf = vec![0 as libc::c_char; 1024];
     let len = unsafe { libc::confstr(name, buf.as_mut_ptr(), buf.len()) };
@@ -193,6 +256,7 @@ fn darwin_dir(name: libc::c_int) -> Option<PathBuf> {
 /// SSH configuration, Rust and Node toolchains with their caches, Xcode, and the per-user
 /// temporary and cache directories that xcrun, cargo and package managers write to.
 /// Writes outside authorized directories stay limited to toolchain homes and caches.
+#[cfg(target_os = "macos")]
 fn toolchain_access(cmd: &mut Command, profile: &mut String) -> Toolchain {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let mut index = 0usize;

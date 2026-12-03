@@ -243,7 +243,7 @@ pub async fn start(store: Arc<Store>) -> AppResult<()> {
         live.tunnel_id = Some(generation.clone());
     }
     store.audit("tunnel.start", "", true);
-    tauri::async_runtime::spawn(supervise(store, config, cancel, generation, child));
+    crate::rt::spawn(supervise(store, config, cancel, generation, child));
     Ok(())
 }
 

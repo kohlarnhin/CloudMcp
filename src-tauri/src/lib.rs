@@ -1,6 +1,10 @@
+// Without the desktop app, functions that only its pages call are unused until the management
+// API exposes them to remote consoles.
+#![cfg_attr(not(feature = "desktop"), allow(dead_code))]
 mod cloudflare;
 #[cfg(unix)]
 mod codex_remote;
+#[cfg(feature = "desktop")]
 mod commands;
 mod executions;
 mod files;
@@ -10,6 +14,7 @@ mod portal;
 mod privacy;
 mod prompts;
 mod proxy;
+mod rt;
 mod server;
 mod shell;
 mod skills;
@@ -17,13 +22,18 @@ mod store;
 mod tunnel;
 mod worker;
 
+#[cfg(feature = "desktop")]
 use std::sync::Arc;
+#[cfg(feature = "desktop")]
 use store::Store;
+#[cfg(feature = "desktop")]
 use tauri::Manager;
 
 pub use headless::run as run_headless;
+pub mod cli;
 pub use worker::run as run_execution_worker;
 
+#[cfg(feature = "desktop")]
 /// Opens the service and the tunnel the way the status page buttons would; a failure shows on
 /// the status page as the tunnel error, and the user can retry from there.
 async fn auto_start(store: Arc<Store>) {
@@ -36,6 +46,7 @@ async fn auto_start(store: Arc<Store>) {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

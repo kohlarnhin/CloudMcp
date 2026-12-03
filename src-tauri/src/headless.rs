@@ -3,7 +3,10 @@ use crate::{
     store::{err, AppResult, Store},
 };
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Deserialize)]
 struct Config {
@@ -44,14 +47,26 @@ fn expand(path: &str) -> AppResult<PathBuf> {
     }
     Ok(PathBuf::from(path))
 }
+/// The data directory the desktop app uses, shared by the headless runner and the CLI.
+pub fn default_data_dir() -> AppResult<PathBuf> {
+    Ok(dirs::data_dir()
+        .ok_or("无法解析应用数据目录")?
+        .join("dev.cloudmcp.desktop"))
+}
+
 pub fn run(path: &str) -> AppResult<()> {
+    let store = open_with_config(path, None)?;
+    serve(store, false)
+}
+
+/// Opens the store named by the config file (or `data_dir` when given) and applies the file.
+pub fn open_with_config(path: &str, data_dir: Option<PathBuf>) -> AppResult<Arc<Store>> {
     let config: Config =
         serde_json::from_slice(&std::fs::read(expand(path)?).map_err(err)?).map_err(err)?;
-    let data = match config.data_dir {
-        Some(path) => expand(&path)?,
-        None => dirs::data_dir()
-            .ok_or("无法解析应用数据目录")?
-            .join("dev.cloudmcp.desktop"),
+    let data = match (data_dir, config.data_dir.as_deref()) {
+        (Some(dir), _) => dir,
+        (None, Some(path)) => expand(path)?,
+        (None, None) => default_data_dir()?,
     };
     let store = Store::open(data)?;
     if config.port.is_some()
@@ -157,9 +172,18 @@ pub fn run(path: &str) -> AppResult<()> {
         };
         store.save_disk(config.disk.unwrap_or(current.disk_mode), excludes)?;
     }
+    Ok(store)
+}
+
+/// Runs the MCP service, and the tunnel when asked, until SIGINT or SIGTERM.
+pub fn serve(store: Arc<Store>, tunnel: bool) -> AppResult<()> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(err)?.block_on(async move {
         server::start(store.clone()).await?;
         eprintln!("CloudMCP: http://127.0.0.1:{}/mcp",store.config().port);
+        if tunnel {
+            crate::tunnel::start(store.clone()).await?;
+            eprintln!("Tunnel: starting cloudflared ({})", store.config().tunnel_mode);
+        }
         eprintln!("Local data: {}",privacy::text(&store.dir.to_string_lossy()));
         #[cfg(unix)] {
             use tokio::signal::unix::{signal,SignalKind};

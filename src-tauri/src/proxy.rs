@@ -383,7 +383,7 @@ fn start_reaper(store: &Arc<Store>) {
     let pool = &store.proxy;
     let weak = Arc::downgrade(store);
     if pool.reaper.set(()).is_ok() {
-        tauri::async_runtime::spawn(async move {
+        crate::rt::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 let Some(store) = weak.upgrade() else { return };
