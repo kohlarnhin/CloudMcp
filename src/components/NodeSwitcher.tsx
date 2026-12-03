@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import { homeDir, join } from '@tauri-apps/api/path';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { ChevronsUpDown, FolderOpen, KeyRound, Laptop, Loader2, Pencil, Plus, Server, ShieldQuestion, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -11,19 +12,23 @@ import { SegmentedControl } from './ui/segmented-control';
 
 type Auth = 'config' | 'password' | 'key';
 interface Node {
-  id: string; name: string; host: string; port?: number; user?: string; auth?: Auth; key_path?: string; has_secret?: boolean;
+  id: string; name: string; host: string; port?: number; user?: string; auth?: Auth; has_secret?: boolean; has_key?: boolean; key_fingerprint?: string;
 }
 interface Probe { os: string; arch: string; version: string | null; cloudflared: boolean; latest: string }
-interface Form { id: string; name: string; host: string; port: string; user: string; auth: Auth; key_path: string; secret: string; has_secret: boolean }
+interface Form {
+  id: string; name: string; host: string; port: string; user: string; auth: Auth;
+  /** A private key just pasted or read from a file; empty keeps the saved one. */
+  key: string; secret: string; has_secret: boolean; has_key: boolean; key_fingerprint?: string;
+}
 
 const HOST_KEY = 'HOSTKEY:';
 const message = (error: unknown) => String(error).replace(/^Error: /, '');
 const authModes = [
   { value: 'password' as const, label: '密码' },
-  { value: 'key' as const, label: '私钥文件' },
+  { value: 'key' as const, label: '私钥' },
   { value: 'config' as const, label: 'SSH 配置', title: '使用 ~/.ssh/config、ssh-agent 和默认密钥' },
 ];
-const blank: Form = { id: '', name: '', host: '', port: '', user: 'root', auth: 'password', key_path: '', secret: '', has_secret: false };
+const blank: Form = { id: '', name: '', host: '', port: '', user: 'root', auth: 'password', key: '', secret: '', has_secret: false, has_key: false };
 
 /** `user@host:port`, leaving out what SSH defaults to. */
 export function nodeAddress(node: Node) {
@@ -152,7 +157,8 @@ function NodesDialog({ nodes, setNodes, onClose }: { nodes: Node[]; setNodes: (n
 function toForm(node: Node): Form {
   return {
     id: node.id, name: node.name, host: node.host, port: node.port ? String(node.port) : '', user: node.user ?? '',
-    auth: node.auth ?? 'config', key_path: node.key_path ?? '', secret: '', has_secret: !!node.has_secret,
+    auth: node.auth ?? 'config', key: '', secret: '', has_secret: !!node.has_secret,
+    has_key: !!node.has_key, key_fingerprint: node.key_fingerprint,
   };
 }
 
@@ -162,12 +168,11 @@ function NodeForm({ initial, busy, setBusy, onSaved, onCancel }: {
 }) {
   const [form, setForm] = useState(initial);
   const [hosts, setHosts] = useState<string[]>([]);
-  const [keys, setKeys] = useState<string[]>([]);
+  const [keyFile, setKeyFile] = useState<string | null>(null);
   const [hostKey, setHostKey] = useState<{ fingerprint: string; then: 'test' | 'save' } | null>(null);
   const [tested, setTested] = useState<string | null>(null);
   useEffect(() => {
     native<string[]>('ssh_hosts').then(setHosts).catch(() => {});
-    native<string[]>('ssh_keys').then(setKeys).catch(() => {});
   }, []);
   const set = <K extends keyof Form>(key: K, value: Form[K]) => {
     setForm(current => ({ ...current, [key]: value }));
@@ -180,11 +185,11 @@ function NodeForm({ initial, busy, setBusy, onSaved, onCancel }: {
   const invalid = !form.host.trim()
     || (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535))
     || (form.auth === 'password' && !form.secret && !(form.has_secret && initial.auth === 'password'))
-    || (form.auth === 'key' && !form.key_path.trim());
+    || (form.auth === 'key' && !form.key.trim() && !(form.has_key && initial.auth === 'key'));
 
   const target = (fingerprint?: string) => ({
     id: form.id, name: form.name, host: form.host.trim(), port: direct ? port : undefined, user: direct ? form.user.trim() || undefined : undefined,
-    auth: form.auth, key_path: form.auth === 'key' ? form.key_path.trim() : undefined, has_secret: form.has_secret,
+    auth: form.auth, key: form.auth === 'key' && form.key.trim() ? form.key : undefined,
     secret: direct && form.secret ? form.secret : undefined, host_key: fingerprint,
   });
 
@@ -209,12 +214,21 @@ function NodeForm({ initial, busy, setBusy, onSaved, onCancel }: {
     }
   };
   const pickKey = async () => {
-    const path = await openDialog({ title: '选择私钥文件', multiple: false, directory: false });
-    if (typeof path === 'string') set('key_path', path);
+    const sshDir = await homeDir().then(home => join(home, '.ssh')).catch(() => undefined);
+    const path = await openDialog({ title: '选择私钥文件', multiple: false, directory: false, defaultPath: sshDir })
+      .catch(() => null);
+    if (typeof path !== 'string') return;
+    try {
+      set('key', await native<string>('ssh_key_read', { path }));
+      setKeyFile(path.split('/').pop() ?? path);
+    } catch (error) {
+      toast.error(message(error));
+    }
   };
 
   const locked = !!busy;
   const secretKept = form.has_secret && initial.auth === form.auth;
+  const keyKept = form.has_key && initial.auth === 'key' && !form.key.trim();
   return <form className="h1-group space-y-3 p-3" data-node-form
     onSubmit={event => { event.preventDefault(); if (!locked && !invalid) void run('save'); }}>
     <div className="flex items-center justify-between gap-3">
@@ -242,14 +256,23 @@ function NodeForm({ initial, busy, setBusy, onSaved, onCancel }: {
       <Input id="node-user" placeholder="root" value={form.user} disabled={locked} autoCapitalize="off" spellCheck={false}
         onChange={event => set('user', event.target.value)} />
     </Field>}
-    {form.auth === 'key' && <Field id="node-key" label="私钥文件">
-      <div className="flex gap-2">
-        <Input id="node-key" list="node-ssh-keys" className="font-mono text-xs" placeholder="~/.ssh/id_ed25519" value={form.key_path}
-          disabled={locked} spellCheck={false} onChange={event => set('key_path', event.target.value)} />
-        <datalist id="node-ssh-keys">{keys.map(k => <option key={k} value={k} />)}</datalist>
-        <Button type="button" variant="outline" size="icon" disabled={locked} aria-label="选择私钥文件" onClick={() => { void pickKey(); }}>
-          <FolderOpen />
-        </Button>
+    {form.auth === 'key' && <Field id="node-key" label="私钥">
+      <textarea id="node-key" rows={4} value={form.key} disabled={locked} spellCheck={false} autoComplete="off"
+        autoCapitalize="off" autoCorrect="off" data-node-key
+        className="block w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 font-mono text-[11px] leading-snug shadow-xs outline-none placeholder:font-sans placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50"
+        placeholder={keyKept ? '已保存在钥匙串，粘贴或选择新私钥可替换' : '粘贴私钥内容（-----BEGIN OPENSSH PRIVATE KEY----- …）'}
+        onChange={event => { set('key', event.target.value); setKeyFile(null); }} />
+      <div className="flex items-center justify-between gap-2">
+        <span className="min-w-0 dash-truncate text-xs text-muted-foreground select-text">
+          {form.key.trim() ? keyFile ? `已读取 ${keyFile}` : '' : keyKept ? `已保存 ${form.key_fingerprint ?? ''}` : ''}
+        </span>
+        <div className="flex shrink-0 gap-1">
+          {form.key && <Button type="button" variant="ghost" size="sm" disabled={locked}
+            onClick={() => { set('key', ''); setKeyFile(null); }}>清空</Button>}
+          <Button type="button" variant="outline" size="sm" disabled={locked} onClick={() => { void pickKey(); }}>
+            <FolderOpen />从文件读取
+          </Button>
+        </div>
       </div>
     </Field>}
     {direct && <Field id="node-secret" label={form.auth === 'password' ? '密码' : '私钥口令（没有可留空）'}>
@@ -271,7 +294,7 @@ function NodeForm({ initial, busy, setBusy, onSaved, onCancel }: {
     {tested && <p className="text-xs text-emerald-600 dark:text-emerald-400" data-node-tested>{tested}</p>}
     <p className="text-xs leading-relaxed text-muted-foreground">
       {form.auth === 'password' ? '密码保存在 macOS 钥匙串。添加后可一键安装专用公钥，改为免密登录。'
-        : form.auth === 'key' ? '私钥口令保存在 macOS 钥匙串。'
+        : form.auth === 'key' ? '私钥和口令都保存在 macOS 钥匙串，之后不再依赖原文件。'
         : '使用 ~/.ssh/config、ssh-agent 和默认密钥登录。'}
       {!editing && ' 未安装时会自动下载与本机相同版本的 CloudMCP 和 cloudflared，并以 systemd 用户服务常驻。'}
     </p>

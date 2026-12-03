@@ -127,7 +127,7 @@ pub fn run() {
             nodes::node_probe,
             nodes::node_install,
             nodes::node_install_key,
-            nodes::ssh_keys,
+            nodes::ssh_key_read,
             nodes::node_call
         ])
         .build(tauri::generate_context!())

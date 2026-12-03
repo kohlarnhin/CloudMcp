@@ -19,7 +19,7 @@ pub enum Auth {
     Config,
     /// A password, kept in the login keychain.
     Password,
-    /// A private key file, with its passphrase in the login keychain when it has one.
+    /// A private key, kept in the login keychain with its passphrase when it has one.
     Key,
 }
 
@@ -35,21 +35,31 @@ pub struct Node {
     pub user: Option<String>,
     #[serde(default)]
     pub auth: Auth,
+    /// The key file older versions signed in with; it is read into the keychain on first use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_path: Option<String>,
     /// Whether the keychain holds this node's password or key passphrase.
     #[serde(default)]
     pub has_secret: bool,
+    /// Whether the keychain holds this node's private key.
+    #[serde(default)]
+    pub has_key: bool,
+    /// The saved key's type and fingerprint (`ED25519 SHA256:…`), for the window to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_fingerprint: Option<String>,
 }
 
-/// A node as the window sends it: the connection plus, when the user typed one, the password or
-/// passphrase to keep in the keychain, and a host key fingerprint the user has just approved.
+/// A node as the window sends it: the connection plus, when the user entered them, the password or
+/// passphrase and the private key to keep in the keychain, and a host key fingerprint the user has
+/// just approved.
 #[derive(Deserialize)]
 pub struct Target {
     #[serde(flatten)]
     node: Node,
     #[serde(default)]
     secret: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
     #[serde(default)]
     host_key: Option<String>,
 }
@@ -111,21 +121,10 @@ fn tidy(mut node: Node) -> AppResult<Node> {
     if node.port == Some(0) {
         return Err("端口无效".into());
     }
-    node.key_path = node
-        .key_path
-        .map(|k| k.trim().to_owned())
-        .filter(|k| !k.is_empty());
-    match node.auth {
-        Auth::Key => {
-            let path = node.key_path.as_deref().ok_or("请选择私钥文件")?;
-            if path.chars().any(char::is_control) {
-                return Err("私钥路径无效".into());
-            }
-            if !expand(path).is_file() {
-                return Err(format!("找不到私钥文件 {path}"));
-            }
-        }
-        _ => node.key_path = None,
+    if node.auth != Auth::Key {
+        node.key_path = None;
+        node.has_key = false;
+        node.key_fingerprint = None;
     }
     if node.auth == Auth::Config {
         node.has_secret = false;
@@ -172,6 +171,140 @@ fn secret_set(id: &str, secret: &str) -> AppResult<()> {
 fn secret_delete(id: &str) {
     let _ = security_framework::passwords::delete_generic_password(KEYCHAIN, id);
 }
+/// The keychain account holding a node's private key; its password or passphrase sits under the
+/// node id itself.
+fn key_account(id: &str) -> String {
+    format!("{id}#key")
+}
+
+/// A private key as SSH reads it: Unix line endings and a final newline, without which OpenSSH
+/// refuses the file.
+fn normalize_key(text: &str) -> AppResult<String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim();
+    if text.len() > 32 * 1024
+        || !text.starts_with("-----BEGIN ")
+        || !text.contains("PRIVATE KEY-----")
+        || !text.ends_with("-----")
+    {
+        return Err("私钥格式无效：需要以 -----BEGIN … PRIVATE KEY----- 开头的完整私钥".into());
+    }
+    Ok(format!("{text}\n"))
+}
+
+/// The node's saved private key: the keychain copy, or for nodes from older versions the key file
+/// they point at.
+fn stored_key(node: &Node) -> Option<String> {
+    if node.has_key {
+        return secret_get(&key_account(&node.id));
+    }
+    let path = node.key_path.as_deref()?;
+    normalize_key(&std::fs::read_to_string(expand(path)).ok()?).ok()
+}
+
+/// A private key written out for one SSH run: 0600, in the app's private /tmp directory, and
+/// deleted when dropped. SSH reads it only while signing in, so a shared connection outlives it.
+struct TempKey(PathBuf);
+
+impl TempKey {
+    fn new(content: &str) -> AppResult<Self> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let path = control_dir()?.join(format!("key-{}", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(err)?;
+        let key = TempKey(path);
+        file.write_all(content.as_bytes()).map_err(err)?;
+        Ok(key)
+    }
+}
+
+impl Drop for TempKey {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+const KEYGEN: &str = "/usr/bin/ssh-keygen";
+
+/// Checks that a private key loads, with its passphrase when it has one. Returns whether it is
+/// encrypted and its type and fingerprint.
+async fn check_key(key: &str, passphrase: Option<&str>) -> AppResult<(bool, String)> {
+    let file = TempKey::new(key)?;
+    let output = |mut cmd: Command| async move {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        tokio::time::timeout(Duration::from_secs(15), cmd.output())
+            .await
+            .map_err(|_| "校验私钥超时".to_owned())?
+            .map_err(|e| format!("无法运行 ssh-keygen：{e}"))
+    };
+    let mut plain = Command::new(KEYGEN);
+    plain.args(["-y", "-P", "", "-f"]).arg(&file.0);
+    let mut out = output(plain).await?;
+    let encrypted = !out.status.success();
+    if encrypted {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.contains("incorrect passphrase") {
+            return Err("私钥格式无效或不受支持".into());
+        }
+        let Some(passphrase) = passphrase.filter(|p| !p.is_empty()) else {
+            return Err("这把私钥有口令，请填写私钥口令".into());
+        };
+        let mut cmd = Command::new(KEYGEN);
+        cmd.args(["-y", "-f"]).arg(&file.0);
+        askpass_env(&mut cmd, Some(passphrase))?;
+        out = output(cmd).await?;
+        if !out.status.success() {
+            return Err("私钥口令不正确".into());
+        }
+    }
+    let public = TempKey::new(&String::from_utf8_lossy(&out.stdout))?;
+    let mut list = Command::new(KEYGEN);
+    list.arg("-lf").arg(&public.0);
+    let listed = output(list).await?;
+    Ok((
+        encrypted,
+        fingerprint(&String::from_utf8_lossy(&listed.stdout)),
+    ))
+}
+
+/// `ED25519 SHA256:…` from a `ssh-keygen -l` line such as `256 SHA256:… comment (ED25519)`.
+fn fingerprint(line: &str) -> String {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let hash = words
+        .iter()
+        .find(|w| w.starts_with("SHA256:"))
+        .copied()
+        .unwrap_or("");
+    let kind = words
+        .last()
+        .filter(|w| w.starts_with('(') && w.ends_with(')'))
+        .map(|w| w.trim_matches(['(', ')']))
+        .unwrap_or("");
+    format!("{kind} {hash}").trim().to_owned()
+}
+
+/// Makes SSH (or ssh-keygen) ask this app for passwords, passphrases and host keys.
+fn askpass_env(cmd: &mut Command, secret: Option<&str>) -> AppResult<()> {
+    let exe = std::env::current_exe().map_err(err)?;
+    cmd.env("SSH_ASKPASS", exe)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("DISPLAY", ":0")
+        .env(ASKPASS, "1")
+        .env_remove(ASKPASS_SECRET)
+        .env_remove(ASKPASS_HOST_KEY)
+        .env_remove(ASKPASS_REPORT);
+    if let Some(secret) = secret {
+        cmd.env(ASKPASS_SECRET, secret);
+    }
+    Ok(())
+}
 
 /// Where multiplexed SSH connections live. Unix socket paths are short on macOS, so this stays in
 /// /tmp rather than the data directory.
@@ -192,6 +325,8 @@ struct Ssh<'a> {
     node: &'a Node,
     /// A password or passphrase the user has just typed and not saved yet.
     secret: Option<&'a str>,
+    /// A private key the user has just entered and not saved yet.
+    key: Option<&'a str>,
     /// A host key fingerprint the user has just approved.
     host_key: Option<&'a str>,
     /// Where the helper leaves an unknown host key's fingerprint for the window to show.
@@ -199,7 +334,7 @@ struct Ssh<'a> {
 }
 
 impl Ssh<'_> {
-    fn base(&self) -> AppResult<Command> {
+    fn base(&self, key_file: Option<&std::path::Path>) -> AppResult<Command> {
         let node = self.node;
         let control = control_dir()?.join("%C");
         let mut cmd = Command::new("/usr/bin/ssh");
@@ -234,8 +369,10 @@ impl Ssh<'_> {
                 ]);
             }
             Auth::Key => {
-                let key = node.key_path.as_deref().ok_or("请选择私钥文件")?;
-                cmd.arg("-i").arg(expand(key)).args([
+                if let Some(key) = key_file {
+                    cmd.arg("-i").arg(key);
+                }
+                cmd.args([
                     "-o",
                     "IdentitiesOnly=yes",
                     "-o",
@@ -250,17 +387,7 @@ impl Ssh<'_> {
                 .map(str::to_owned)
                 .or_else(|| node.has_secret.then(|| secret_get(&node.id)).flatten()),
         };
-        let exe = std::env::current_exe().map_err(err)?;
-        cmd.env("SSH_ASKPASS", exe)
-            .env("SSH_ASKPASS_REQUIRE", "force")
-            .env("DISPLAY", ":0")
-            .env(ASKPASS, "1")
-            .env_remove(ASKPASS_SECRET)
-            .env_remove(ASKPASS_HOST_KEY)
-            .env_remove(ASKPASS_REPORT);
-        if let Some(secret) = secret {
-            cmd.env(ASKPASS_SECRET, secret);
-        }
+        askpass_env(&mut cmd, secret.as_deref())?;
         if let Some(key) = self.host_key {
             cmd.env(ASKPASS_HOST_KEY, key);
         }
@@ -274,8 +401,8 @@ impl Ssh<'_> {
         Ok(cmd)
     }
 
-    fn command(&self, remote: &str) -> AppResult<Command> {
-        let mut cmd = self.base()?;
+    fn command(&self, remote: &str, key_file: Option<&std::path::Path>) -> AppResult<Command> {
+        let mut cmd = self.base(key_file)?;
         cmd.arg("--").arg(&self.node.host).arg(remote);
         Ok(cmd)
     }
@@ -283,7 +410,7 @@ impl Ssh<'_> {
     /// Closes the shared connection, so the next call signs in again with the node's current
     /// settings.
     async fn close(&self) {
-        if let Ok(mut cmd) = self.base() {
+        if let Ok(mut cmd) = self.base(None) {
             cmd.args(["-O", "exit", "--", &self.node.host]);
             let _ = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await;
         }
@@ -291,8 +418,19 @@ impl Ssh<'_> {
 
     /// Runs a remote shell snippet and returns its standard output.
     async fn run(&self, remote: &str, input: &str, timeout: Duration) -> AppResult<String> {
+        // Written only for this run; a shared connection that is already open never reads it.
+        let key = match self.node.auth {
+            Auth::Key => {
+                let key = match self.key {
+                    Some(key) => normalize_key(key)?,
+                    None => stored_key(self.node).ok_or("请粘贴或选择私钥")?,
+                };
+                Some(TempKey::new(&key)?)
+            }
+            _ => None,
+        };
         let mut child = self
-            .command(remote)?
+            .command(remote, key.as_ref().map(|k| k.0.as_path()))?
             .spawn()
             .map_err(|e| format!("无法启动 ssh：{e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
@@ -335,7 +473,7 @@ impl Ssh<'_> {
             if detail.contains("Permission denied") || detail.contains("Too many authentication") {
                 return Err(match self.node.auth {
                     Auth::Password => "SSH 认证失败：用户名或密码不正确".into(),
-                    Auth::Key => "SSH 认证失败：服务器不接受这把私钥，或私钥口令不正确".into(),
+                    Auth::Key => "SSH 认证失败：服务器不接受这把私钥".into(),
                     Auth::Config => format!("SSH 认证失败：{detail}。可改用密码或私钥文件登录"),
                 });
             }
@@ -435,6 +573,7 @@ async fn rpc(node: &Node, cmd: &str, args: Value) -> AppResult<Value> {
     let ssh = Ssh {
         node,
         secret: None,
+        key: None,
         host_key: None,
         report: None,
     };
@@ -451,18 +590,65 @@ async fn rpc(node: &Node, cmd: &str, args: Value) -> AppResult<Value> {
 /// can test a connection before saving it.
 fn resolve(store: &Store, target: &Target) -> AppResult<Node> {
     let mut node = tidy(target.node.clone())?;
-    if let Ok(saved) = find(store, &node.id) {
-        // A saved secret stays usable while the auth kind is unchanged.
-        node.has_secret = saved.has_secret && saved.auth == node.auth;
-    } else {
-        node.has_secret = false;
-    }
+    // What the keychain holds comes from the saved node, never the window, and stays usable while
+    // the auth kind is unchanged.
+    let saved = find(store, &node.id).ok().filter(|s| s.auth == node.auth);
+    node.has_secret = saved.as_ref().is_some_and(|s| s.has_secret);
+    node.has_key = saved.as_ref().is_some_and(|s| s.has_key);
+    node.key_fingerprint = saved.as_ref().and_then(|s| s.key_fingerprint.clone());
+    node.key_path = saved.and_then(|s| s.key_path);
     Ok(node)
 }
 
+/// The private key a form is working with (just entered, else saved) and its passphrase (just
+/// typed, else saved), checked so a bad key or passphrase is named before SSH tries it.
+async fn form_key(node: &Node, target: &Target) -> AppResult<(String, bool, String)> {
+    let key = match target.key.as_deref().filter(|k| !k.trim().is_empty()) {
+        Some(key) => normalize_key(key)?,
+        None => stored_key(node).ok_or("请粘贴或选择私钥")?,
+    };
+    let passphrase = match target.secret.as_deref().filter(|s| !s.is_empty()) {
+        Some(typed) => Some(typed.to_owned()),
+        None if node.has_secret => secret_get(&node.id),
+        None => None,
+    };
+    let (encrypted, fingerprint) = check_key(&key, passphrase.as_deref()).await?;
+    Ok((key, encrypted, fingerprint))
+}
+
+/// Saved nodes. Nodes from older versions that point at a key file have it read into the
+/// keychain here, so they no longer depend on the file.
 #[tauri::command]
 pub fn node_list(state: State<'_, Arc<Store>>) -> Value {
-    json!(load(&state))
+    let mut nodes = load(&state);
+    let mut changed = false;
+    for node in nodes
+        .iter_mut()
+        .filter(|n| n.auth == Auth::Key && !n.has_key)
+    {
+        if let Some(key) = stored_key(node) {
+            if secret_set(&key_account(&node.id), &key).is_ok() {
+                node.has_key = true;
+                node.key_fingerprint = TempKey::new(&key).ok().and_then(|file| {
+                    let out = std::process::Command::new(KEYGEN)
+                        .arg("-lf")
+                        .arg(&file.0)
+                        .stdin(Stdio::null())
+                        .output()
+                        .ok()?;
+                    out.status
+                        .success()
+                        .then(|| fingerprint(&String::from_utf8_lossy(&out.stdout)))
+                });
+                node.key_path = None;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let _ = store_nodes(&state, &nodes);
+    }
+    json!(nodes)
 }
 
 #[tauri::command]
@@ -478,9 +664,30 @@ pub async fn node_save(state: State<'_, Arc<Store>>, node: Target) -> AppResult<
         }
         saved.id = uuid::Uuid::new_v4().to_string();
     }
+    if saved.auth == Auth::Key {
+        let (key, encrypted, fingerprint) = form_key(&saved, &node).await?;
+        secret_set(&key_account(&saved.id), &key)?;
+        saved.has_key = true;
+        saved.key_fingerprint = Some(fingerprint);
+        saved.key_path = None;
+        match node.secret.as_deref().filter(|s| !s.is_empty()) {
+            Some(passphrase) if encrypted => {
+                secret_set(&saved.id, passphrase)?;
+                saved.has_secret = true;
+            }
+            _ if encrypted => {}
+            _ => {
+                secret_delete(&saved.id);
+                saved.has_secret = false;
+            }
+        }
+    } else {
+        secret_delete(&key_account(&saved.id));
+    }
     match saved.auth {
+        Auth::Key => {}
         Auth::Config => secret_delete(&saved.id),
-        _ => match node.secret.as_deref() {
+        Auth::Password => match node.secret.as_deref() {
             Some(secret) if !secret.is_empty() => {
                 secret_set(&saved.id, secret)?;
                 saved.has_secret = true;
@@ -497,6 +704,7 @@ pub async fn node_save(state: State<'_, Arc<Store>>, node: Target) -> AppResult<
         Ssh {
             node: &nodes[index],
             secret: None,
+            key: None,
             host_key: None,
             report: None,
         }
@@ -516,6 +724,7 @@ pub async fn node_remove(state: State<'_, Arc<Store>>, id: String) -> AppResult<
         Ssh {
             node: &node,
             secret: None,
+            key: None,
             host_key: None,
             report: None,
         }
@@ -523,6 +732,7 @@ pub async fn node_remove(state: State<'_, Arc<Store>>, id: String) -> AppResult<
         .await;
     }
     secret_delete(&id);
+    secret_delete(&key_account(&id));
     let nodes: Vec<Node> = load(&state).into_iter().filter(|n| n.id != id).collect();
     store_nodes(&state, &nodes)
 }
@@ -559,27 +769,17 @@ pub fn ssh_hosts() -> Vec<String> {
     hosts
 }
 
-/// Private keys in `~/.ssh`, for the key file picker.
+/// Reads a private key file the user picked, so the form holds the key itself and the node never
+/// depends on the file.
 #[tauri::command]
-pub fn ssh_keys() -> Vec<String> {
-    let Some(home) = dirs::home_dir() else {
-        return vec![];
-    };
-    let Ok(entries) = std::fs::read_dir(home.join(".ssh")) else {
-        return vec![];
-    };
-    let mut keys: Vec<String> = entries
-        .flatten()
-        .filter(|e| e.path().is_file())
-        .filter(|e| {
-            std::fs::read_to_string(e.path())
-                .map(|t| t.starts_with("-----BEGIN") && t.contains("PRIVATE KEY"))
-                .unwrap_or(false)
-        })
-        .map(|e| format!("~/.ssh/{}", e.file_name().to_string_lossy()))
-        .collect();
-    keys.sort();
-    keys
+pub fn ssh_key_read(path: String) -> AppResult<String> {
+    let path = expand(&path);
+    let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取 {}：{e}", path.display()))?;
+    if !meta.is_file() || meta.len() > 32 * 1024 {
+        return Err("这不是私钥文件".into());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|_| "这不是私钥文件".to_owned())?;
+    normalize_key(&text).map_err(|_| "这不是私钥文件（需要私钥，不是 .pub 公钥）".into())
 }
 
 const PROBE: &str = "PATH=\"$HOME/.local/bin:$PATH\"; uname -s; uname -m; (cloudmcp version 2>/dev/null || true); (command -v cloudflared >/dev/null && echo cloudflared || true)";
@@ -590,15 +790,24 @@ const PROBE: &str = "PATH=\"$HOME/.local/bin:$PATH\"; uname -s; uname -m; (cloud
 #[tauri::command]
 pub async fn node_probe(state: State<'_, Arc<Store>>, node: Target) -> AppResult<Value> {
     let resolved = resolve(&state, &node)?;
+    let key = match resolved.auth {
+        Auth::Key => Some(form_key(&resolved, &node).await?.0),
+        _ => None,
+    };
     let report = control_dir()?.join(format!("hostkey-{}", uuid::Uuid::new_v4()));
     let ssh = Ssh {
         node: &resolved,
         secret: node.secret.as_deref().filter(|s| !s.is_empty()),
+        key: key.as_deref(),
         host_key: node.host_key.as_deref(),
         report: Some(report.clone()),
     };
     // A form test must sign in with what the form holds, not ride a connection opened earlier.
-    if node.secret.is_some() || node.host_key.is_some() || find(&state, &resolved.id).is_err() {
+    if node.secret.is_some()
+        || node.key.is_some()
+        || node.host_key.is_some()
+        || find(&state, &resolved.id).is_err()
+    {
         ssh.close().await;
     }
     let out = ssh.run(PROBE, "", Duration::from_secs(30)).await;
@@ -650,6 +859,7 @@ fi
     let ssh = Ssh {
         node: &node,
         secret: None,
+        key: None,
         host_key: None,
         report: None,
     };
@@ -657,39 +867,38 @@ fi
     Ok(json!({ "version": out.trim().strip_prefix("cloudmcp ").unwrap_or(out.trim()) }))
 }
 
-/// The key this app installs on nodes for password-free sign-in. It is CloudMCP's own key, so the
-/// user's default keys are never created or changed.
-fn app_key() -> AppResult<PathBuf> {
-    let home = dirs::home_dir().ok_or("找不到主目录")?;
-    let dir = home.join(".ssh");
-    let key = dir.join("cloudmcp_ed25519");
-    if !key.is_file() {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(&dir).map_err(err)?;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        let status = std::process::Command::new("/usr/bin/ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-C", "cloudmcp", "-f"])
-            .arg(&key)
-            .stdin(Stdio::null())
-            .status()
-            .map_err(|e| format!("无法生成密钥：{e}"))?;
-        if !status.success() {
-            return Err("生成密钥失败".into());
+/// A fresh ed25519 key pair for one node, generated in the app's private /tmp directory and
+/// returned as (private, public) text; nothing is left on disk or in `~/.ssh`.
+fn new_key() -> AppResult<(String, String)> {
+    let path = control_dir()?.join(format!("gen-{}", uuid::Uuid::new_v4()));
+    let public_path = path.with_extension("pub");
+    let status = std::process::Command::new(KEYGEN)
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "cloudmcp", "-f"])
+        .arg(&path)
+        .stdin(Stdio::null())
+        .status();
+    let read = (
+        std::fs::read_to_string(&path),
+        std::fs::read_to_string(&public_path),
+    );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&public_path);
+    match (status, read) {
+        (Ok(status), (Ok(private), Ok(public))) if status.success() => {
+            Ok((private, public.trim().to_owned()))
         }
+        _ => Err("生成密钥失败".into()),
     }
-    Ok(key)
 }
 
-/// Adds this app's public key to the node's `authorized_keys` over the current (password)
-/// connection, checks that the key signs in, then switches the node to it and forgets the
-/// password.
+/// Generates a key for the node, adds its public half to the node's `authorized_keys` over the
+/// current (password) connection, checks that it signs in, then switches the node to it (kept in
+/// the keychain) and forgets the password.
 #[tauri::command]
 pub async fn node_install_key(state: State<'_, Arc<Store>>, id: String) -> AppResult<Node> {
     let node = find(&state, &id)?;
-    let key = app_key()?;
-    let public = std::fs::read_to_string(key.with_extension("pub"))
-        .map_err(|e| format!("无法读取公钥：{e}"))?;
-    let public = public.trim();
+    let (private, public) = new_key()?;
+    let public = public.as_str();
     if public.contains(['\n', '\'']) {
         return Err("公钥格式无效".into());
     }
@@ -699,20 +908,24 @@ pub async fn node_install_key(state: State<'_, Arc<Store>>, id: String) -> AppRe
     let ssh = Ssh {
         node: &node,
         secret: None,
+        key: None,
         host_key: None,
         report: None,
     };
     ssh.run(&script, "", Duration::from_secs(30)).await?;
     ssh.close().await;
-    let switched = Node {
+    let mut switched = Node {
         auth: Auth::Key,
-        key_path: Some("~/.ssh/cloudmcp_ed25519".into()),
+        key_path: None,
         has_secret: false,
+        has_key: false,
+        key_fingerprint: None,
         ..node.clone()
     };
     let check = Ssh {
         node: &switched,
         secret: None,
+        key: Some(&private),
         host_key: None,
         report: None,
     };
@@ -721,6 +934,10 @@ pub async fn node_install_key(state: State<'_, Arc<Store>>, id: String) -> AppRe
             "公钥已写入，但用它登录失败（{error}）。服务器可能禁用了公钥登录，已保留密码登录"
         ));
     }
+    let (_, fingerprint) = check_key(&normalize_key(&private)?, None).await?;
+    secret_set(&key_account(&id), &normalize_key(&private)?)?;
+    switched.has_key = true;
+    switched.key_fingerprint = Some(fingerprint);
     let mut nodes = load(&state);
     if let Some(slot) = nodes.iter_mut().find(|n| n.id == id) {
         *slot = switched.clone();
@@ -820,6 +1037,8 @@ mod tests {
             auth,
             key_path: Some("/nonexistent".into()),
             has_secret: true,
+            has_key: true,
+            key_fingerprint: Some("ED25519 SHA256:x".into()),
         }
     }
 
@@ -829,9 +1048,10 @@ mod tests {
         assert_eq!(n.host, "10.0.0.5");
         assert_eq!(n.user.as_deref(), Some("root"));
         assert_eq!(n.key_path, None);
+        assert!(!n.has_key && n.key_fingerprint.is_none());
         assert_eq!(n.name, "root@10.0.0.5:2222");
         assert!(!tidy(node(Auth::Config)).unwrap().has_secret);
-        assert!(tidy(node(Auth::Key)).is_err());
+        assert!(tidy(node(Auth::Key)).unwrap().has_key);
         let mut bad = node(Auth::Password);
         bad.host = "-oProxyCommand=x".into();
         assert!(tidy(bad).is_err());
@@ -841,6 +1061,59 @@ mod tests {
         let mut bad = node(Auth::Password);
         bad.port = Some(0);
         assert!(tidy(bad).is_err());
+    }
+
+    #[test]
+    fn keys_are_normalized_and_checked() {
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\r\nabc\r\n-----END OPENSSH PRIVATE KEY-----";
+        assert_eq!(
+            normalize_key(&format!("  {key}  ")).unwrap(),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n"
+        );
+        assert!(normalize_key("ssh-ed25519 AAAA user").is_err());
+        assert!(normalize_key("-----BEGIN OPENSSH PRIVATE KEY-----\nabc").is_err());
+        assert_eq!(
+            fingerprint("256 SHA256:QRBz3Io t (ED25519)\n"),
+            "ED25519 SHA256:QRBz3Io"
+        );
+        assert_eq!(
+            fingerprint("2048 SHA256:Im sandbox@(none) (RSA)"),
+            "RSA SHA256:Im"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_key_reads_keys_and_asks_for_passphrases() {
+        let dir = std::env::temp_dir().join(format!("cloudmcp-key-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, pass: &str| {
+            let path = dir.join(name);
+            let ok = std::process::Command::new(KEYGEN)
+                .args(["-q", "-t", "ed25519", "-C", "t", "-N", pass, "-f"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            std::fs::read_to_string(path).unwrap()
+        };
+        let plain = make("plain", "");
+        let locked = make("locked", "secret-pass");
+        let (encrypted, fingerprint) = check_key(&normalize_key(&plain).unwrap(), None)
+            .await
+            .unwrap();
+        assert!(!encrypted && fingerprint.starts_with("ED25519 SHA256:"));
+        assert_eq!(
+            check_key(&normalize_key(&locked).unwrap(), None)
+                .await
+                .unwrap_err(),
+            "这把私钥有口令，请填写私钥口令"
+        );
+        let broken = plain.replacen('A', "B", 3);
+        assert!(check_key(&normalize_key(&broken).unwrap(), None)
+            .await
+            .is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
