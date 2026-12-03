@@ -140,7 +140,7 @@ jobs:
       - name: Verify and package
         run: |
           binary="src-tauri/target/$RUST_TARGET/release/cloudmcp"
-          file "$binary" | grep -q 'statically linked'
+          file "$binary" | grep -Eq 'statically linked|static-pie linked'
           test "$("$binary" version)" = "cloudmcp $GITHUB_REF_NAME"
           "$binary" --data-dir "$RUNNER_TEMP/cloudmcp-data" status
           name="cloudmcp_${GITHUB_REF_NAME}_linux_${ARCH}"
