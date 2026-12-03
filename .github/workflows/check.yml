@@ -35,6 +35,8 @@ jobs:
           cargo test --locked --no-default-features
           cargo build --release --locked --no-default-features --target ${{ matrix.arch }}-unknown-linux-musl
           ./target/${{ matrix.arch }}-unknown-linux-musl/release/cloudmcp version
+      - name: Management socket and Landlock sandbox
+        run: scripts/linux-smoke.sh src-tauri/target/${{ matrix.arch }}-unknown-linux-musl/release/cloudmcp
 
   test:
     name: Test on macOS

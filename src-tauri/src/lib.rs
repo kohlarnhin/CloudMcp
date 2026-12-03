@@ -1,6 +1,7 @@
 // Without the desktop app, functions that only its pages call are unused until the management
 // API exposes them to remote consoles.
 #![cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub mod admin;
 mod cloudflare;
 #[cfg(unix)]
 mod codex_remote;
@@ -9,7 +10,11 @@ mod commands;
 mod executions;
 mod files;
 mod headless;
+#[cfg(target_os = "linux")]
+mod landlock;
 mod mcp;
+#[cfg(feature = "desktop")]
+mod nodes;
 mod portal;
 mod privacy;
 mod prompts;
@@ -30,6 +35,12 @@ use store::Store;
 use tauri::Manager;
 
 pub use headless::run as run_headless;
+
+/// `cloudmcp --landlock SPEC -- PROGRAM…`: run PROGRAM inside the Linux command sandbox.
+#[cfg(target_os = "linux")]
+pub fn run_sandboxed(spec: &str, argv: &[String]) -> Result<(), String> {
+    landlock::exec(spec, argv)
+}
 pub mod cli;
 pub use worker::run as run_execution_worker;
 
@@ -101,7 +112,14 @@ pub fn run() {
             commands::skill_import_sources,
             commands::skill_scan,
             commands::skill_parse,
-            commands::skill_import
+            commands::skill_import,
+            nodes::node_list,
+            nodes::node_save,
+            nodes::node_remove,
+            nodes::ssh_hosts,
+            nodes::node_probe,
+            nodes::node_install,
+            nodes::node_call
         ])
         .build(tauri::generate_context!())
         .expect("CloudMCP 启动失败")

@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::process::Command;
@@ -123,6 +124,70 @@ pub async fn login(store: &Store) -> AppResult<()> {
     }
     store.audit("cloudflare.login", "", true);
     Ok(())
+}
+
+/// Starts `cloudflared tunnel login` for a headless node and returns the authorization link as soon
+/// as cloudflared prints it; the login keeps waiting in the background for up to ten minutes.
+pub async fn login_url(store: &Arc<Store>) -> AppResult<Value> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    if logged_in(store) {
+        return Ok(json!({ "logged_in": true }));
+    }
+    private_dir(&home(store))?;
+    let mut cmd = cloudflared(store);
+    cmd.args(["tunnel", "login"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动 cloudflared：{e}"))?;
+    let mut lines = BufReader::new(child.stderr.take().ok_or("无法读取 cloudflared 输出")?).lines();
+    let mut stdout =
+        BufReader::new(child.stdout.take().ok_or("无法读取 cloudflared 输出")?).lines();
+    let find = async {
+        let mut tail = String::new();
+        loop {
+            let line = tokio::select! {
+                l = lines.next_line() => l,
+                l = stdout.next_line() => l,
+            };
+            match line {
+                Ok(Some(line)) => {
+                    if let Some(start) = line.find("https://") {
+                        let url = line[start..]
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
+                        if url.contains("cloudflare") {
+                            return Ok(url);
+                        }
+                    }
+                    tail = line;
+                }
+                _ => return Err(format!("Cloudflare 登录未开始：{}", last_error(&tail))),
+            }
+        }
+    };
+    let url: String = tokio::time::timeout(Duration::from_secs(30), find)
+        .await
+        .map_err(|_| "cloudflared 未输出授权链接".to_owned())??;
+    let store = store.clone();
+    crate::rt::spawn(async move {
+        let drain = async {
+            loop {
+                tokio::select! {
+                    l = lines.next_line() => if !matches!(l, Ok(Some(_))) { break },
+                    l = stdout.next_line() => if !matches!(l, Ok(Some(_))) { break },
+                }
+            }
+            child.wait().await
+        };
+        let _ = tokio::time::timeout(LOGIN_TIMEOUT, drain).await;
+        store.audit("cloudflare.login", "", logged_in(&store));
+    });
+    Ok(json!({ "logged_in": false, "url": url }))
 }
 
 pub fn logout(store: &Store) -> AppResult<()> {

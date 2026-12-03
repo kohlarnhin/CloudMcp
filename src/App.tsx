@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
 import { Activity, BookOpen, FolderKey, Info, ListChecks, Bot, Plug, SlidersHorizontal, Stethoscope, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { AboutPage } from './components/AboutPage';
@@ -21,7 +20,9 @@ import { Toaster } from './components/ui/sonner';
 import { useAppUpdate } from './hooks/useAppUpdate';
 import { useAppearance } from './hooks/useAppearance';
 import { useSnapshot } from './hooks/useSnapshot';
-import { desktop } from './lib/desktop';
+import { pickDirectory } from './lib/desktop';
+import { NodeSwitcher } from './components/NodeSwitcher';
+import { RemoteFolderDialog } from './components/RemoteFolderDialog';
 import { runningCount } from './lib/executions';
 import type { Execution } from './types';
 
@@ -75,9 +76,8 @@ export function App() {
 
   const addDirectory = async () => {
     try {
-      if (!desktop) throw new Error('请在桌面应用中添加目录');
-      const path = await open({ directory: true, multiple: false, title: '选择向 MCP 客户端开放完整权限的目录' });
-      if (typeof path === 'string') setDirectory(path);
+      const path = await pickDirectory('选择向 MCP 客户端开放完整权限的目录');
+      if (path) setDirectory(path);
     } catch (error) {
       toast.error(String(error));
     }
@@ -105,6 +105,8 @@ export function App() {
           </div>
         </div>
       </header>
+
+      <NodeSwitcher />
 
       <nav className="sidebar-nav" aria-label="主导航">
         {navGroups.map(group => <div key={group.label}>
@@ -148,7 +150,7 @@ export function App() {
           <header className="dash-page-heading">
             <div>
               <h1>执行记录</h1>
-              <p className="dash-page-description">本机最近 50 条命令{data.settings.codex_enabled && data.settings.pi_enabled ? '与 Codex、Pi 会话' : data.settings.codex_enabled ? '与 Codex 会话' : data.settings.pi_enabled ? '与 Pi 会话' : ''}，远端断开后仍持续记录。</p>
+              <p className="dash-page-description">最近 50 条命令{data.settings.codex_enabled && data.settings.pi_enabled ? '与 Codex、Pi 会话' : data.settings.codex_enabled ? '与 Codex 会话' : data.settings.pi_enabled ? '与 Pi 会话' : ''}，远端断开后仍持续记录。</p>
             </div>
           </header>
           <ExecutionTable executions={data.executions} onOpen={run => openExecution(run, 'executions')} />
@@ -164,6 +166,7 @@ export function App() {
           onBack={() => setView({ page: view.back })} />}
       </div>
     </main>
+    <RemoteFolderDialog />
     {directory && <AddDirectoryDialog key={directory} path={directory} action={action} onClose={() => setDirectory(null)} />}
   </div></>;
 }

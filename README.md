@@ -227,21 +227,32 @@ cloudmcp --headless /path/to/cloudmcp.json
 
 ## Linux 服务器
 
-Linux 版是不含界面的 `cloudmcp` 命令行，静态编译（musl），x86_64（amd64）和 aarch64（arm64）各一个包，不依赖 WebKit/GTK。从 Release 下载 `cloudmcp_<版本>_linux_<架构>.tar.gz`，解压后放到 PATH 中：
+Linux 版是不含界面的 `cloudmcp` 命令行，静态编译（musl），x86_64（amd64）和 aarch64（arm64）各一个包，不依赖 WebKit/GTK。
+
+### 从 Mac 一键添加（推荐）
+
+Mac 应用侧栏顶部的设备切换 → 「添加节点」，填 `~/.ssh/config` 里的主机别名或 `user@host`（需已配置 SSH 密钥登录，可先 `ssh-copy-id`）。未安装时会自动下载与 Mac 相同版本的 CloudMCP 和 cloudflared 到 `~/.local/bin`，并以 systemd 用户服务常驻。切换到该节点后，服务状态、授权目录、MCP 转发、Skill、Agent、执行记录、诊断和设置都作用于这台服务器；Cloudflare 登录的授权页在 Mac 浏览器打开。
+
+管理走 SSH：Mac 通过复用的 SSH 连接在服务器上执行 `cloudmcp rpc`，它转发到服务进程的本机 unix socket（数据目录下 `admin.sock`，权限 0600）。管理面不监听任何网络端口，认证即 SSH。每台服务器的 MCP 用各自的隧道域名和令牌。
+
+### 手动安装
+
+从 Release 下载 `cloudmcp_<版本>_linux_<架构>.tar.gz`：
 
 ```sh
 tar xzf cloudmcp_*_linux_$(uname -m).tar.gz
-sudo install cloudmcp_*/cloudmcp /usr/local/bin/
+install -D cloudmcp_*/cloudmcp ~/.local/bin/cloudmcp
 cloudmcp dir add ~/projects/app --name app   # 授权目录
 cloudmcp token                               # MCP 访问令牌
 cloudmcp tunnel login                        # 打印授权链接，在任意设备的浏览器打开
 cloudmcp tunnel setup linux.example.com      # 固定隧道与 DNS
-cloudmcp service install                     # systemd 用户服务，开机常驻
-systemctl --user enable --now cloudmcp
+cloudmcp service install --enable            # systemd 用户服务，开机常驻并启动隧道
 ```
 
-其余命令：`cloudmcp status`、`cloudmcp serve [--config FILE] [--tunnel]`、`cloudmcp config get|set KEY VALUE`、`cloudmcp dir list|rm`、`cloudmcp token --rotate`。数据目录默认 `~/.local/share/dev.cloudmcp.desktop`，可用 `--data-dir` 或 `CLOUDMCP_DATA_DIR` 指定。服务运行中改动设置，需重启服务生效。
+其余命令：`cloudmcp status`、`cloudmcp serve [--config FILE] [--tunnel]`、`cloudmcp config get|set KEY VALUE`、`cloudmcp dir list|rm`、`cloudmcp token --rotate`、`cloudmcp rpc`。数据目录默认 `~/.local/share/dev.cloudmcp.desktop`，可用 `--data-dir` 或 `CLOUDMCP_DATA_DIR` 指定。服务运行中，`dir`、`token --rotate`、`tunnel setup` 等改动直接发给服务、立即生效；端口等连接设置需先停止连接。服务未登录时保持运行需 `sudo loginctl enable-linger $USER`。
 
-cloudflared 需自行安装（发行版包或 Cloudflare 官方包）。Linux 上的 `command_exec` 以服务用户身份在授权目录中运行，尚无系统沙箱，建议用专用账户运行服务。
+### 命令沙箱
+
+Linux 上的 `command_exec` 用 Landlock（内核 5.13+）限制：可读系统目录和工具链（`~/.config`、`~/.ssh`、`~/.cargo` 等），只能写授权目录、命令临时目录、`/tmp` 和工具链缓存，读不到 CloudMCP 数据目录和整盘模式下的排除目录。内核不支持 Landlock 时命令照常运行并在输出中提示。容器或专用虚拟机中可设 `CLOUDMCP_SANDBOX=none` 关闭。
 
 本地构建：`cd src-tauri && cargo build --release --no-default-features`；默认特性 `desktop` 构建 macOS 桌面应用。

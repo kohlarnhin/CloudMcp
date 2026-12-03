@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { BookOpen, Download, FolderOpen, Loader2, Pencil, Plus, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { desktop, native, preview } from '../lib/desktop';
+import { desktop, native, pickDirectory, preview } from '../lib/desktop';
 import type { Skill, SkillCandidate, SkillSource } from '../types';
 import Button from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
@@ -139,7 +138,7 @@ function ImportDialog({ existing, onClose, onImported }: {
   }, [text]);
 
   const pickFolder = async () => {
-    const path = desktop ? await openDialog({ directory: true, multiple: false, title: '选择 Skill 文件夹（含 SKILL.md）或存放多个 Skill 的目录' }) : '/Users/me/skills';
+    const path = desktop ? await pickDirectory('选择 Skill 文件夹（含 SKILL.md）或存放多个 Skill 的目录') : '/Users/me/skills';
     if (typeof path !== 'string') return;
     const skills = await native<SkillCandidate[]>('skill_scan', { path });
     if (skills.length === 0) { toast.error('这个文件夹里没有找到 SKILL.md'); return; }

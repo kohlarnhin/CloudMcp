@@ -178,9 +178,11 @@ pub fn open_with_config(path: &str, data_dir: Option<PathBuf>) -> AppResult<Arc<
 /// Runs the MCP service, and the tunnel when asked, until SIGINT or SIGTERM.
 pub fn serve(store: Arc<Store>, tunnel: bool) -> AppResult<()> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(err)?.block_on(async move {
+        #[cfg(unix)]
+        crate::admin::listen(store.clone()).await?;
         server::start(store.clone()).await?;
         eprintln!("CloudMCP: http://127.0.0.1:{}/mcp",store.config().port);
-        if tunnel {
+        if tunnel || store.config().auto_start {
             crate::tunnel::start(store.clone()).await?;
             eprintln!("Tunnel: starting cloudflared ({})", store.config().tunnel_mode);
         }
@@ -192,6 +194,9 @@ pub fn serve(store: Arc<Store>, tunnel: bool) -> AppResult<()> {
         }
         #[cfg(not(unix))] tokio::signal::ctrl_c().await.map_err(err)?;
         server::stop(&store);
+        crate::tunnel::stop(&store);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(crate::admin::socket_path(&store.dir));
         Ok(())
     })
 }

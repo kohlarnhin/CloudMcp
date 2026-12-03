@@ -1,6 +1,6 @@
 [package]
 name = "cloudmcp"
-version = "0.2.5"
+version = "0.2.6"
 description = "Scoped local MCP tools for remote agents"
 edition = "2021"
 rust-version = "1.88"
@@ -50,6 +50,9 @@ libc = "0.2"
 tempfile = "3"
 toml = "0.8"
 reqwest = { version = "0.13", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 futures-util = { version = "0.3", features = ["sink"] }

@@ -54,7 +54,7 @@ pub fn command(
     let temp = tempfile::tempdir().map_err(err)?;
     #[cfg(not(target_os = "macos"))]
     {
-        let cmd = linux_command(&scope.path, command, temp.path());
+        let cmd = linux_command(store, &scope.path, command, temp.path())?;
         return Ok((cmd, temp));
     }
     #[cfg(target_os = "macos")]
@@ -142,10 +142,9 @@ pub fn command(
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// Linux servers run commands as the service user in the authorized directory, with a cleared
-/// environment like macOS. There is no system sandbox yet: writes are limited by the service
-/// user's own permissions, so run the CLI under a dedicated account.
+/// environment like macOS, inside the Landlock sandbox described in `landlock.rs`.
 #[cfg(not(target_os = "macos"))]
-fn linux_command(dir: &str, command: &str, temp: &Path) -> Command {
+fn linux_command(store: &Store, dir: &str, command: &str, temp: &Path) -> AppResult<Command> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let path = [
         ".cargo/bin",
@@ -161,7 +160,22 @@ fn linux_command(dir: &str, command: &str, temp: &Path) -> Command {
     .chain(["/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned()])
     .collect::<Vec<_>>()
     .join(":");
-    let mut cmd = Command::new("/bin/sh");
+    let mut cmd;
+    #[cfg(target_os = "linux")]
+    if crate::landlock::disabled() {
+        cmd = Command::new("/bin/sh");
+    } else {
+        let spec = crate::landlock::spec(store, temp)?;
+        cmd = Command::new(std::env::current_exe().map_err(err)?);
+        cmd.arg("--landlock")
+            .arg(serde_json::to_string(&spec).map_err(err)?)
+            .args(["--", "/bin/sh"]);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = store;
+        cmd = Command::new("/bin/sh");
+    }
     cmd.args(["-c", command])
         .env_clear()
         .env("TMPDIR", temp)
@@ -183,7 +197,7 @@ fn linux_command(dir: &str, command: &str, temp: &Path) -> Command {
             cmd.env(key, value);
         }
     }
-    cmd
+    Ok(cmd)
 }
 
 #[cfg(target_os = "macos")]

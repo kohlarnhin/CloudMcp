@@ -9,6 +9,15 @@ fn main() {
             eprintln!("{error}");
             std::process::exit(1);
         }
+    } else if args.first().is_some_and(|arg| arg == "--landlock") {
+        #[cfg(target_os = "linux")]
+        if args.len() >= 4 && args[2] == "--" {
+            if let Err(error) = cloudmcp_lib::run_sandboxed(&args[1], &args[3..]) {
+                eprintln!("{error}");
+            }
+            std::process::exit(126);
+        }
+        std::process::exit(2);
     } else if args.first().is_some_and(|arg| arg == "--headless") {
         if args.len() != 2 {
             eprintln!("Usage: cloudmcp --headless /path/to/config.json");

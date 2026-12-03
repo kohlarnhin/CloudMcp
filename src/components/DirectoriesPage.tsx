@@ -1,5 +1,4 @@
 import { useRef, useState } from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
 import { Ellipsis, FolderKey, HardDrive, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { DropdownMenu } from 'radix-ui';
@@ -12,7 +11,7 @@ import { RevokeDirectoryDialog } from './RevokeDirectoryDialog';
 import Button from './ui/button';
 import { Empty, EmptyTitle } from './ui/empty';
 import { Switch } from './ui/switch';
-import { desktop } from '../lib/desktop';
+import { desktop, pickDirectory } from '../lib/desktop';
 
 type DirectoryAction = 'rename' | 'revoke';
 
@@ -56,7 +55,7 @@ function DiskPanel({ data, action }: { data: Snapshot; action: SnapshotAction })
   const addExclude = async () => {
     try {
       if (!desktop) throw new Error('请在桌面应用中选择目录');
-      const path = await open({ directory: true, multiple: false, title: '选择不向 Agent 开放的目录' });
+      const path = await pickDirectory('选择不向 Agent 开放的目录');
       if (typeof path === 'string' && !excludes.includes(path)) await save([...excludes, path]);
     } catch (error) {
       toast.error(String(error));
