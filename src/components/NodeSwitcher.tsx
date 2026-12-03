@@ -1,16 +1,34 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { ChevronsUpDown, Laptop, Loader2, Plus, Server, Trash2 } from 'lucide-react';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { ChevronsUpDown, FolderOpen, KeyRound, Laptop, Loader2, Pencil, Plus, Server, ShieldQuestion, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { activeNode, desktop, native, switchNode } from '../lib/desktop';
 import Button from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
+import { SegmentedControl } from './ui/segmented-control';
 
-interface Node { id: string; name: string; host: string }
+type Auth = 'config' | 'password' | 'key';
+interface Node {
+  id: string; name: string; host: string; port?: number; user?: string; auth?: Auth; key_path?: string; has_secret?: boolean;
+}
 interface Probe { os: string; arch: string; version: string | null; cloudflared: boolean; latest: string }
+interface Form { id: string; name: string; host: string; port: string; user: string; auth: Auth; key_path: string; secret: string; has_secret: boolean }
 
+const HOST_KEY = 'HOSTKEY:';
 const message = (error: unknown) => String(error).replace(/^Error: /, '');
+const authModes = [
+  { value: 'password' as const, label: '密码' },
+  { value: 'key' as const, label: '私钥文件' },
+  { value: 'config' as const, label: 'SSH 配置', title: '使用 ~/.ssh/config、ssh-agent 和默认密钥' },
+];
+const blank: Form = { id: '', name: '', host: '', port: '', user: 'root', auth: 'password', key_path: '', secret: '', has_secret: false };
+
+/** `user@host:port`, leaving out what SSH defaults to. */
+export function nodeAddress(node: Node) {
+  return `${node.user ? `${node.user}@` : ''}${node.host}${node.port && node.port !== 22 ? `:${node.port}` : ''}`;
+}
 
 export function NodeSwitcher() {
   const [nodes, setNodes] = useState<Node[]>([]);
@@ -26,7 +44,7 @@ export function NodeSwitcher() {
       <span className="sidebar-nav-icon" aria-hidden="true">{activeNode ? <Server size={15} /> : <Laptop size={15} />}</span>
       <span className="min-w-0 flex-1">
         <span className="block dash-truncate">{activeNode ? current?.name ?? '远程节点' : '本机'}</span>
-        <span className="block dash-truncate text-[11px] text-muted-foreground">{activeNode ? current?.host ?? '' : '这台 Mac'}</span>
+        <span className="block dash-truncate text-[11px] text-muted-foreground">{activeNode ? current ? nodeAddress(current) : '' : '这台 Mac'}</span>
       </span>
       <ChevronsUpDown size={14} className="shrink-0 text-muted-foreground" />
     </button>
@@ -35,26 +53,24 @@ export function NodeSwitcher() {
 }
 
 function NodesDialog({ nodes, setNodes, onClose }: { nodes: Node[]; setNodes: (nodes: Node[]) => void; onClose: () => void }) {
-  const [hosts, setHosts] = useState<string[]>([]);
-  const [host, setHost] = useState('');
-  const [name, setName] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [probes, setProbes] = useState<Record<string, Probe | string>>({});
+  const [form, setForm] = useState<Form | null>(nodes.length ? null : blank);
 
-  useEffect(() => { native<string[]>('ssh_hosts').then(setHosts).catch(() => {}); }, []);
+  const probe = (node: Node) => native<Probe>('node_probe', { node })
+    .then(result => setProbes(current => ({ ...current, [node.id]: result })))
+    .catch(error => setProbes(current => ({
+      ...current,
+      [node.id]: message(error).startsWith(HOST_KEY) ? '主机指纹未确认，请编辑节点后重新连接' : message(error),
+    })));
   useEffect(() => {
-    for (const node of nodes) {
-      if (probes[node.id] !== undefined) continue;
-      native<Probe>('node_probe', { host: node.host })
-        .then(probe => setProbes(current => ({ ...current, [node.id]: probe })))
-        .catch(error => setProbes(current => ({ ...current, [node.id]: message(error) })));
-    }
+    for (const node of nodes) if (probes[node.id] === undefined) void probe(node);
   }, [nodes]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const install = async (node: Node) => {
     setBusy(node.id);
     try {
-      const result = await native<{ version: string }>('node_install', { host: node.host });
+      const result = await native<{ version: string }>('node_install', { id: node.id });
       toast.success(`${node.name} 已安装 CloudMCP ${result.version}`);
       setProbes(current => ({ ...current, [node.id]: { ...(current[node.id] as Probe), version: result.version } }));
     } catch (error) {
@@ -63,21 +79,16 @@ function NodesDialog({ nodes, setNodes, onClose }: { nodes: Node[]; setNodes: (n
       setBusy(null);
     }
   };
-  const add = async () => {
-    setBusy('add');
+  const installKey = async (node: Node) => {
+    setBusy(node.id);
     try {
-      const probe = await native<Probe>('node_probe', { host });
-      if (probe.os !== 'Linux') throw new Error(`${host} 不是 Linux 主机（${probe.os || '未知系统'}）`);
-      const node = await native<Node>('node_save', { node: { id: '', name, host } });
-      setProbes(current => ({ ...current, [node.id]: probe }));
-      setNodes([...nodes, node]);
-      setHost('');
-      setName('');
-      if (!probe.version) await install(node);
+      const updated = await native<Node>('node_install_key', { id: node.id });
+      setNodes(nodes.map(n => n.id === node.id ? updated : n));
+      toast.success(`${node.name} 已改为密钥登录，密码已从钥匙串删除`);
     } catch (error) {
       toast.error(message(error));
     } finally {
-      setBusy(current => current === 'add' ? null : current);
+      setBusy(null);
     }
   };
   const remove = async (node: Node) => {
@@ -89,9 +100,15 @@ function NodesDialog({ nodes, setNodes, onClose }: { nodes: Node[]; setNodes: (n
       toast.error(message(error));
     }
   };
+  const saved = (node: Node, result: Probe, isNew: boolean) => {
+    setProbes(current => ({ ...current, [node.id]: result }));
+    setNodes(isNew ? [...nodes, node] : nodes.map(n => n.id === node.id ? node : n));
+    setForm(null);
+    if (isNew && !result.version) void install(node);
+  };
 
   return <Dialog open onOpenChange={next => { if (!next && !busy) onClose(); }}>
-    <DialogContent data-nodes-dialog className="max-w-lg">
+    <DialogContent data-nodes-dialog className="max-h-[calc(100vh-3rem)] max-w-lg grid-cols-[minmax(0,1fr)] overflow-y-auto">
       <DialogHeader>
         <DialogTitle>设备</DialogTitle>
         <DialogDescription>在本机和远程 Linux 节点之间切换，所有页面作用于所选设备。远程节点通过 SSH 管理。</DialogDescription>
@@ -99,45 +116,182 @@ function NodesDialog({ nodes, setNodes, onClose }: { nodes: Node[]; setNodes: (n
       <ul className="h1-group divide-y divide-border/60">
         <NodeRow icon={<Laptop size={15} />} name="本机" detail="这台 Mac" selected={!activeNode} onSelect={() => switchNode(null)} />
         {nodes.map(node => {
-          const probe = probes[node.id];
-          const info = probe === undefined ? '连接中…'
-            : typeof probe === 'string' ? probe
-            : !probe.version ? `${probe.arch} · 未安装 CloudMCP`
-            : `${probe.arch} · v${probe.version}${probe.cloudflared ? '' : ' · 缺少 cloudflared'}`;
-          const ready = typeof probe === 'object' && !!probe.version;
-          const outdated = typeof probe === 'object' && probe.version && probe.version !== probe.latest;
-          return <NodeRow key={node.id} icon={<Server size={15} />} name={node.name} detail={`${node.host} · ${info}`}
+          const result = probes[node.id];
+          const info = result === undefined ? '连接中…'
+            : typeof result === 'string' ? result
+            : !result.version ? `${result.arch} · 未安装 CloudMCP`
+            : `${result.arch} · v${result.version}${result.cloudflared ? '' : ' · 缺少 cloudflared'}`;
+          const ready = typeof result === 'object' && !!result.version;
+          const outdated = typeof result === 'object' && result.version && result.version !== result.latest;
+          return <NodeRow key={node.id} icon={<Server size={15} />} name={node.name} detail={`${nodeAddress(node)} · ${info}`}
             selected={activeNode === node.id} onSelect={ready ? () => switchNode(node.id) : undefined}
             actions={<>
-              {typeof probe === 'object' && (!probe.version || outdated) && <Button size="sm" variant="outline" disabled={!!busy}
+              {typeof result === 'object' && (!result.version || outdated) && <Button size="sm" variant="outline" disabled={!!busy}
                 onClick={() => { void install(node); }}>
-                {busy === node.id && <Loader2 className="animate-spin" />}{probe.version ? `升级到 v${probe.latest}` : '安装'}
+                {busy === node.id && <Loader2 className="animate-spin" />}{result.version ? `升级到 v${result.latest}` : '安装'}
               </Button>}
+              {node.auth === 'password' && typeof result === 'object' && <Button size="icon-sm" variant="ghost" disabled={!!busy}
+                title="安装 CloudMCP 专用公钥，改为免密登录" aria-label={`为 ${node.name} 配置免密登录`}
+                onClick={() => { void installKey(node); }}><KeyRound /></Button>}
+              <Button size="icon-sm" variant="ghost" disabled={!!busy} aria-label={`编辑 ${node.name}`}
+                onClick={() => setForm(toForm(node))}><Pencil /></Button>
               <Button size="icon-sm" variant="ghost-destructive" disabled={!!busy} aria-label={`移除 ${node.name}`}
                 onClick={() => { void remove(node); }}><Trash2 /></Button>
             </>} />;
         })}
       </ul>
-      <form className="h1-group space-y-3 p-3" onSubmit={event => { event.preventDefault(); if (!busy && host.trim()) void add(); }}>
-        <div className="space-y-1.5">
-          <Label htmlFor="node-host">SSH 主机</Label>
-          <Input id="node-host" list="node-ssh-hosts" placeholder="~/.ssh/config 中的别名，或 user@host" value={host}
-            disabled={!!busy} onChange={event => setHost(event.target.value)} />
-          <datalist id="node-ssh-hosts">{hosts.map(h => <option key={h} value={h} />)}</datalist>
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="node-name">名称（可选）</Label>
-          <Input id="node-name" maxLength={40} value={name} disabled={!!busy} onChange={event => setName(event.target.value)} />
-        </div>
-        <p className="text-xs leading-relaxed text-muted-foreground">需要已配置 SSH 密钥登录（ssh-copy-id）。未安装时会自动下载与本机相同版本的 CloudMCP（x86_64 / arm64）和 cloudflared，并以 systemd 用户服务常驻。</p>
-        <div className="flex justify-end">
-          <Button type="submit" disabled={!!busy || !host.trim()}>
-            {busy === 'add' ? <Loader2 className="animate-spin" /> : <Plus />}{busy === 'add' ? '连接中…' : '添加节点'}
-          </Button>
-        </div>
-      </form>
+      {form
+        ? <NodeForm key={form.id || 'new'} initial={form} busy={busy} setBusy={setBusy} onSaved={saved} onCancel={nodes.length ? () => setForm(null) : undefined} />
+        : <div className="flex justify-end">
+          <Button variant="outline" disabled={!!busy} onClick={() => setForm(blank)}><Plus />添加节点</Button>
+        </div>}
     </DialogContent>
   </Dialog>;
+}
+
+function toForm(node: Node): Form {
+  return {
+    id: node.id, name: node.name, host: node.host, port: node.port ? String(node.port) : '', user: node.user ?? '',
+    auth: node.auth ?? 'config', key_path: node.key_path ?? '', secret: '', has_secret: !!node.has_secret,
+  };
+}
+
+function NodeForm({ initial, busy, setBusy, onSaved, onCancel }: {
+  initial: Form; busy: string | null; setBusy: (busy: string | null) => void;
+  onSaved: (node: Node, probe: Probe, isNew: boolean) => void; onCancel?: () => void;
+}) {
+  const [form, setForm] = useState(initial);
+  const [hosts, setHosts] = useState<string[]>([]);
+  const [keys, setKeys] = useState<string[]>([]);
+  const [hostKey, setHostKey] = useState<{ fingerprint: string; then: 'test' | 'save' } | null>(null);
+  const [tested, setTested] = useState<string | null>(null);
+  useEffect(() => {
+    native<string[]>('ssh_hosts').then(setHosts).catch(() => {});
+    native<string[]>('ssh_keys').then(setKeys).catch(() => {});
+  }, []);
+  const set = <K extends keyof Form>(key: K, value: Form[K]) => {
+    setForm(current => ({ ...current, [key]: value }));
+    setTested(null);
+  };
+
+  const editing = !!form.id;
+  const direct = form.auth !== 'config';
+  const port = form.port.trim() ? Number(form.port) : undefined;
+  const invalid = !form.host.trim()
+    || (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535))
+    || (form.auth === 'password' && !form.secret && !(form.has_secret && initial.auth === 'password'))
+    || (form.auth === 'key' && !form.key_path.trim());
+
+  const target = (fingerprint?: string) => ({
+    id: form.id, name: form.name, host: form.host.trim(), port: direct ? port : undefined, user: direct ? form.user.trim() || undefined : undefined,
+    auth: form.auth, key_path: form.auth === 'key' ? form.key_path.trim() : undefined, has_secret: form.has_secret,
+    secret: direct && form.secret ? form.secret : undefined, host_key: fingerprint,
+  });
+
+  const run = async (action: 'test' | 'save', fingerprint?: string) => {
+    setBusy('form');
+    setHostKey(null);
+    try {
+      const probe = await native<Probe>('node_probe', { node: target(fingerprint) });
+      if (probe.os !== 'Linux') throw new Error(`${form.host} 不是 Linux 主机（${probe.os || '未知系统'}）`);
+      if (action === 'test') {
+        setTested(`连接成功：${probe.arch}${probe.version ? ` · CloudMCP v${probe.version}` : ' · 未安装 CloudMCP'}`);
+        return;
+      }
+      const node = await native<Node>('node_save', { node: target() });
+      onSaved(node, probe, !editing);
+    } catch (error) {
+      const text = message(error);
+      if (text.startsWith(HOST_KEY)) setHostKey({ fingerprint: text.slice(HOST_KEY.length).trim(), then: action });
+      else toast.error(text);
+    } finally {
+      setBusy(null);
+    }
+  };
+  const pickKey = async () => {
+    const path = await openDialog({ title: '选择私钥文件', multiple: false, directory: false });
+    if (typeof path === 'string') set('key_path', path);
+  };
+
+  const locked = !!busy;
+  const secretKept = form.has_secret && initial.auth === form.auth;
+  return <form className="h1-group space-y-3 p-3" data-node-form
+    onSubmit={event => { event.preventDefault(); if (!locked && !invalid) void run('save'); }}>
+    <div className="flex items-center justify-between gap-3">
+      <span className="text-sm font-medium">{editing ? `编辑 ${initial.name}` : '添加节点'}</span>
+      <SegmentedControl label="登录方式" value={form.auth} options={authModes} disabled={locked} className="dash-segments"
+        onChange={value => { set('auth', value); set('secret', ''); }} />
+    </div>
+    {direct
+      ? <div className="grid grid-cols-[1fr_88px] gap-2">
+        <Field id="node-host" label="主机 / IP">
+          <Input id="node-host" placeholder="192.168.1.10 或 example.com" value={form.host} disabled={locked}
+            autoCapitalize="off" autoCorrect="off" spellCheck={false} onChange={event => set('host', event.target.value)} />
+        </Field>
+        <Field id="node-port" label="端口">
+          <Input id="node-port" inputMode="numeric" placeholder="22" value={form.port} disabled={locked}
+            onChange={event => set('port', event.target.value.replace(/\D/g, '').slice(0, 5))} />
+        </Field>
+      </div>
+      : <Field id="node-host" label="SSH 主机">
+        <Input id="node-host" list="node-ssh-hosts" placeholder="~/.ssh/config 中的别名，或 user@host" value={form.host}
+          disabled={locked} autoCapitalize="off" spellCheck={false} onChange={event => set('host', event.target.value)} />
+        <datalist id="node-ssh-hosts">{hosts.map(h => <option key={h} value={h} />)}</datalist>
+      </Field>}
+    {direct && <Field id="node-user" label="用户名">
+      <Input id="node-user" placeholder="root" value={form.user} disabled={locked} autoCapitalize="off" spellCheck={false}
+        onChange={event => set('user', event.target.value)} />
+    </Field>}
+    {form.auth === 'key' && <Field id="node-key" label="私钥文件">
+      <div className="flex gap-2">
+        <Input id="node-key" list="node-ssh-keys" className="font-mono text-xs" placeholder="~/.ssh/id_ed25519" value={form.key_path}
+          disabled={locked} spellCheck={false} onChange={event => set('key_path', event.target.value)} />
+        <datalist id="node-ssh-keys">{keys.map(k => <option key={k} value={k} />)}</datalist>
+        <Button type="button" variant="outline" size="icon" disabled={locked} aria-label="选择私钥文件" onClick={() => { void pickKey(); }}>
+          <FolderOpen />
+        </Button>
+      </div>
+    </Field>}
+    {direct && <Field id="node-secret" label={form.auth === 'password' ? '密码' : '私钥口令（没有可留空）'}>
+      <Input id="node-secret" type="password" autoComplete="off" value={form.secret} disabled={locked}
+        placeholder={secretKept ? '已保存在钥匙串，留空则不变' : ''} onChange={event => set('secret', event.target.value)} />
+    </Field>}
+    <Field id="node-name" label="名称（可选）">
+      <Input id="node-name" maxLength={40} value={form.name} disabled={locked} onChange={event => set('name', event.target.value)} />
+    </Field>
+    {hostKey && <div className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs leading-relaxed" data-host-key>
+      <div className="flex items-center gap-1.5 font-medium"><ShieldQuestion size={14} />首次连接，请核对主机指纹</div>
+      <p className="font-mono break-all select-text">{hostKey.fingerprint}</p>
+      <p className="text-muted-foreground">可在服务器上执行 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 对照。确认后会写入 ~/.ssh/known_hosts。</p>
+      <div className="flex justify-end gap-2">
+        <Button type="button" size="sm" variant="ghost" onClick={() => setHostKey(null)}>取消</Button>
+        <Button type="button" size="sm" onClick={() => { void run(hostKey.then, hostKey.fingerprint.split(' ').pop()); }}>信任并继续</Button>
+      </div>
+    </div>}
+    {tested && <p className="text-xs text-emerald-600 dark:text-emerald-400" data-node-tested>{tested}</p>}
+    <p className="text-xs leading-relaxed text-muted-foreground">
+      {form.auth === 'password' ? '密码保存在 macOS 钥匙串。添加后可一键安装专用公钥，改为免密登录。'
+        : form.auth === 'key' ? '私钥口令保存在 macOS 钥匙串。'
+        : '使用 ~/.ssh/config、ssh-agent 和默认密钥登录。'}
+      {!editing && ' 未安装时会自动下载与本机相同版本的 CloudMCP 和 cloudflared，并以 systemd 用户服务常驻。'}
+    </p>
+    <div className="flex justify-end gap-2">
+      {onCancel && <Button type="button" variant="ghost" disabled={locked} onClick={onCancel}>取消</Button>}
+      <Button type="button" variant="outline" disabled={locked || invalid} onClick={() => { void run('test'); }}>
+        {busy === 'form' && <Loader2 className="animate-spin" />}测试连接
+      </Button>
+      <Button type="submit" disabled={locked || invalid}>
+        {editing ? '保存' : <><Plus />添加节点</>}
+      </Button>
+    </div>
+  </form>;
+}
+
+function Field({ id, label, children }: { id: string; label: string; children: ReactNode }) {
+  return <div className="space-y-1.5">
+    <Label htmlFor={id}>{label}</Label>
+    {children}
+  </div>;
 }
 
 function NodeRow({ icon, name, detail, selected, onSelect, actions }: {

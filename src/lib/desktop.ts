@@ -52,7 +52,7 @@ export function switchNode(id: string | null) {
 }
 
 /** Commands that always run on this Mac: they manage the nodes themselves. */
-const LOCAL_COMMANDS = new Set(['node_list', 'node_save', 'node_remove', 'ssh_hosts', 'node_probe', 'node_install', 'node_call']);
+const LOCAL_COMMANDS = new Set(['node_list', 'node_save', 'node_remove', 'ssh_hosts', 'node_probe', 'node_install', 'node_install_key', 'ssh_keys', 'node_call']);
 
 export async function native<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (import.meta.env.DEV && preview) {

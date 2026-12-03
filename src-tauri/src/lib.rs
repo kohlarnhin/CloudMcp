@@ -27,6 +27,13 @@ mod store;
 mod tunnel;
 mod worker;
 
+/// When SSH started this app as its askpass helper (remote nodes), answers the prompt and returns
+/// the exit code; otherwise returns None.
+#[cfg(feature = "desktop")]
+pub fn ssh_askpass() -> Option<i32> {
+    nodes::is_askpass().then(nodes::askpass)
+}
+
 #[cfg(feature = "desktop")]
 use std::sync::Arc;
 #[cfg(feature = "desktop")]
@@ -119,6 +126,8 @@ pub fn run() {
             nodes::ssh_hosts,
             nodes::node_probe,
             nodes::node_install,
+            nodes::node_install_key,
+            nodes::ssh_keys,
             nodes::node_call
         ])
         .build(tauri::generate_context!())

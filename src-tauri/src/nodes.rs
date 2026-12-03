@@ -10,12 +10,48 @@ use tokio::{io::AsyncWriteExt, process::Command};
 
 const REPO: &str = "https://github.com/kohlarnhin/CloudMcp";
 
+/// How the app signs in to a node.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Auth {
+    /// Whatever `~/.ssh/config`, the agent and the default keys provide.
+    #[default]
+    Config,
+    /// A password, kept in the login keychain.
+    Password,
+    /// A private key file, with its passphrase in the login keychain when it has one.
+    Key,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Node {
     pub id: String,
     pub name: String,
-    /// An SSH destination: a `~/.ssh/config` alias, `host`, `user@host` or `ssh://user@host:port`.
+    /// A `~/.ssh/config` alias, a host name or an IP address (older nodes may hold `user@host`).
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub auth: Auth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    /// Whether the keychain holds this node's password or key passphrase.
+    #[serde(default)]
+    pub has_secret: bool,
+}
+
+/// A node as the window sends it: the connection plus, when the user typed one, the password or
+/// passphrase to keep in the keychain, and a host key fingerprint the user has just approved.
+#[derive(Deserialize)]
+pub struct Target {
+    #[serde(flatten)]
+    node: Node,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    host_key: Option<String>,
 }
 
 fn load(store: &Store) -> Vec<Node> {
@@ -47,16 +83,94 @@ fn find(store: &Store, id: &str) -> AppResult<Node> {
         .ok_or_else(|| "节点不存在".into())
 }
 
-fn check_host(host: &str) -> AppResult<&str> {
-    let host = host.trim();
-    if host.is_empty()
-        || host.starts_with('-')
-        || host.len() > 255
-        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+fn plain(value: &str, what: &str) -> AppResult<()> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.len() > 255
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        return Err("SSH 主机格式无效，请填写 ~/.ssh/config 中的别名或 user@host".into());
+        return Err(format!("{what}格式无效"));
     }
-    Ok(host)
+    Ok(())
+}
+
+/// Trims and checks a node's connection fields.
+fn tidy(mut node: Node) -> AppResult<Node> {
+    node.host = node.host.trim().to_owned();
+    plain(&node.host, "主机")?;
+    node.user = node
+        .user
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty());
+    if let Some(user) = &node.user {
+        plain(user, "用户名")?;
+        if user.contains('@') {
+            return Err("用户名格式无效".into());
+        }
+    }
+    if node.port == Some(0) {
+        return Err("端口无效".into());
+    }
+    node.key_path = node
+        .key_path
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty());
+    match node.auth {
+        Auth::Key => {
+            let path = node.key_path.as_deref().ok_or("请选择私钥文件")?;
+            if path.chars().any(char::is_control) {
+                return Err("私钥路径无效".into());
+            }
+            if !expand(path).is_file() {
+                return Err(format!("找不到私钥文件 {path}"));
+            }
+        }
+        _ => node.key_path = None,
+    }
+    if node.auth == Auth::Config {
+        node.has_secret = false;
+    }
+    let name = node.name.trim();
+    node.name = if name.is_empty() {
+        label(&node)
+    } else {
+        name.chars().take(40).collect()
+    };
+    Ok(node)
+}
+
+/// `user@host:port`, with the parts the node leaves to SSH defaults left out.
+fn label(node: &Node) -> String {
+    let mut text = node.host.clone();
+    if let Some(user) = &node.user {
+        text = format!("{user}@{text}");
+    }
+    if let Some(port) = node.port.filter(|p| *p != 22) {
+        text = format!("{text}:{port}");
+    }
+    text
+}
+
+fn expand(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+const KEYCHAIN: &str = "CloudMCP SSH";
+
+fn secret_get(id: &str) -> Option<String> {
+    security_framework::passwords::get_generic_password(KEYCHAIN, id)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+}
+fn secret_set(id: &str, secret: &str) -> AppResult<()> {
+    security_framework::passwords::set_generic_password(KEYCHAIN, id, secret.as_bytes())
+        .map_err(|e| format!("无法写入钥匙串：{e}"))
+}
+fn secret_delete(id: &str) {
+    let _ = security_framework::passwords::delete_generic_password(KEYCHAIN, id);
 }
 
 /// Where multiplexed SSH connections live. Unix socket paths are short on macOS, so this stays in
@@ -69,74 +183,262 @@ fn control_dir() -> AppResult<PathBuf> {
     Ok(dir)
 }
 
-fn ssh(host: &str, remote: &str) -> AppResult<Command> {
-    let control = control_dir()?.join("%C");
-    let mut cmd = Command::new("/usr/bin/ssh");
-    cmd.args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        "ControlMaster=auto",
-        "-o",
-        &format!("ControlPath={}", control.display()),
-        "-o",
-        "ControlPersist=600",
-        "-o",
-        "ServerAliveInterval=15",
-        "--",
-        check_host(host)?,
-        remote,
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
-    Ok(cmd)
+/// One SSH invocation for a node. The connection is shared between calls (ControlMaster), so a
+/// password or passphrase is only needed when it is first opened. SSH asks for those, and for an
+/// unknown host key, through this app running as its askpass helper (see [`askpass`]); the
+/// password itself goes from the keychain or the form to the helper's environment, never onto a
+/// command line.
+struct Ssh<'a> {
+    node: &'a Node,
+    /// A password or passphrase the user has just typed and not saved yet.
+    secret: Option<&'a str>,
+    /// A host key fingerprint the user has just approved.
+    host_key: Option<&'a str>,
+    /// Where the helper leaves an unknown host key's fingerprint for the window to show.
+    report: Option<PathBuf>,
 }
 
-/// Runs a remote shell snippet and returns its standard output.
-async fn run(host: &str, remote: &str, input: &str, timeout: Duration) -> AppResult<String> {
-    let mut child = ssh(host, remote)?
-        .spawn()
-        .map_err(|e| format!("无法启动 ssh：{e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).await.map_err(err)?;
-    }
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| "SSH 操作超时".to_owned())?
-        .map_err(err)?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim().lines().last().unwrap_or("").to_owned();
-        return Err(match output.status.code() {
-            Some(255) if detail.contains("Permission denied") => {
-                format!("SSH 认证失败：{detail}。请先在终端执行 ssh-copy-id {host} 配置密钥登录")
+impl Ssh<'_> {
+    fn base(&self) -> AppResult<Command> {
+        let node = self.node;
+        let control = control_dir()?.join("%C");
+        let mut cmd = Command::new("/usr/bin/ssh");
+        cmd.args([
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "StrictHostKeyChecking=ask",
+            "-o",
+            "NumberOfPasswordPrompts=1",
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            &format!("ControlPath={}", control.display()),
+            "-o",
+            "ControlPersist=600",
+            "-o",
+            "ServerAliveInterval=15",
+        ]);
+        if let Some(port) = node.port {
+            cmd.args(["-p", &port.to_string()]);
+        }
+        if let Some(user) = &node.user {
+            cmd.args(["-l", user]);
+        }
+        match node.auth {
+            Auth::Config => {}
+            Auth::Password => {
+                cmd.args([
+                    "-o",
+                    "PreferredAuthentications=keyboard-interactive,password,publickey",
+                ]);
             }
-            Some(255) => format!("SSH 连接失败：{detail}"),
+            Auth::Key => {
+                let key = node.key_path.as_deref().ok_or("请选择私钥文件")?;
+                cmd.arg("-i").arg(expand(key)).args([
+                    "-o",
+                    "IdentitiesOnly=yes",
+                    "-o",
+                    "PreferredAuthentications=publickey",
+                ]);
+            }
+        }
+        let secret = match node.auth {
+            Auth::Config => None,
+            _ => self
+                .secret
+                .map(str::to_owned)
+                .or_else(|| node.has_secret.then(|| secret_get(&node.id)).flatten()),
+        };
+        let exe = std::env::current_exe().map_err(err)?;
+        cmd.env("SSH_ASKPASS", exe)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", ":0")
+            .env(ASKPASS, "1")
+            .env_remove(ASKPASS_SECRET)
+            .env_remove(ASKPASS_HOST_KEY)
+            .env_remove(ASKPASS_REPORT);
+        if let Some(secret) = secret {
+            cmd.env(ASKPASS_SECRET, secret);
+        }
+        if let Some(key) = self.host_key {
+            cmd.env(ASKPASS_HOST_KEY, key);
+        }
+        if let Some(report) = &self.report {
+            cmd.env(ASKPASS_REPORT, report);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        Ok(cmd)
+    }
+
+    fn command(&self, remote: &str) -> AppResult<Command> {
+        let mut cmd = self.base()?;
+        cmd.arg("--").arg(&self.node.host).arg(remote);
+        Ok(cmd)
+    }
+
+    /// Closes the shared connection, so the next call signs in again with the node's current
+    /// settings.
+    async fn close(&self) {
+        if let Ok(mut cmd) = self.base() {
+            cmd.args(["-O", "exit", "--", &self.node.host]);
+            let _ = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await;
+        }
+    }
+
+    /// Runs a remote shell snippet and returns its standard output.
+    async fn run(&self, remote: &str, input: &str, timeout: Duration) -> AppResult<String> {
+        let mut child = self
+            .command(remote)?
+            .spawn()
+            .map_err(|e| format!("无法启动 ssh：{e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input.as_bytes()).await.map_err(err)?;
+        }
+        let output = tokio::time::timeout(timeout, child.wait_with_output())
+            .await
+            .map_err(|_| "SSH 操作超时".to_owned())?
+            .map_err(err)?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        if output.status.success() {
+            return Ok(stdout);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .trim()
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if output.status.code() == Some(255) {
+            if let Some(found) = self
+                .report
+                .as_ref()
+                .and_then(|r| std::fs::read_to_string(r).ok())
+            {
+                return Err(format!("{HOST_KEY_PREFIX}{}", found.trim()));
+            }
+            if stderr.contains("Host key verification failed")
+                || stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+            {
+                return Err(if stderr.contains("HAS CHANGED") {
+                    "主机指纹与 known_hosts 中记录的不一致，可能是重装过系统，也可能被中间人攻击。确认无误后请在终端用 ssh-keygen -R 删除旧记录".into()
+                } else {
+                    "主机指纹未确认".into()
+                });
+            }
+            if detail.contains("Permission denied") || detail.contains("Too many authentication") {
+                return Err(match self.node.auth {
+                    Auth::Password => "SSH 认证失败：用户名或密码不正确".into(),
+                    Auth::Key => "SSH 认证失败：服务器不接受这把私钥，或私钥口令不正确".into(),
+                    Auth::Config => format!("SSH 认证失败：{detail}。可改用密码或私钥文件登录"),
+                });
+            }
+            return Err(format!("SSH 连接失败：{detail}"));
+        }
+        Err(match output.status.code() {
             Some(127) => "远端未安装 cloudmcp".into(),
             _ if !detail.is_empty() => detail,
             _ => format!("远端命令失败（{}）", output.status),
-        });
+        })
     }
-    Ok(stdout)
+}
+
+/// Error prefix the window recognizes as "show this host key and ask before trusting it".
+const HOST_KEY_PREFIX: &str = "HOSTKEY:";
+const ASKPASS: &str = "CLOUDMCP_ASKPASS";
+const ASKPASS_SECRET: &str = "CLOUDMCP_ASKPASS_SECRET";
+const ASKPASS_HOST_KEY: &str = "CLOUDMCP_ASKPASS_HOST_KEY";
+const ASKPASS_REPORT: &str = "CLOUDMCP_ASKPASS_REPORT";
+
+/// Whether this process was started by SSH as the askpass helper.
+pub fn is_askpass() -> bool {
+    std::env::var_os(ASKPASS).is_some() && std::env::var_os("SSH_ASKPASS").is_some()
+}
+
+/// The askpass helper: SSH runs this app with a prompt and reads the answer from standard output.
+/// It answers a password or passphrase prompt with the node's secret, and an unknown host key
+/// prompt with "yes" only when the key is the one the user approved; otherwise it records the
+/// fingerprint for the window and declines.
+pub fn askpass() -> i32 {
+    let prompt = std::env::args().nth(1).unwrap_or_default();
+    match askpass_answer(
+        &prompt,
+        std::env::var(ASKPASS_SECRET).ok().as_deref(),
+        std::env::var(ASKPASS_HOST_KEY).ok().as_deref(),
+    ) {
+        Answer::Reply(text) => {
+            println!("{text}");
+            0
+        }
+        Answer::UnknownHost(found) => {
+            if let Ok(path) = std::env::var(ASKPASS_REPORT) {
+                let _ = std::fs::write(path, found);
+            }
+            1
+        }
+        Answer::Decline => 1,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Reply(String),
+    UnknownHost(String),
+    Decline,
+}
+
+fn askpass_answer(prompt: &str, secret: Option<&str>, approved: Option<&str>) -> Answer {
+    let lower = prompt.to_lowercase();
+    if lower.contains("continue connecting") {
+        let fingerprint = prompt
+            .split_whitespace()
+            .find(|w| w.starts_with("SHA256:"))
+            .map(|w| w.trim_end_matches(['.', ',']))
+            .unwrap_or("");
+        if fingerprint.is_empty() {
+            return Answer::Decline;
+        }
+        if approved == Some(fingerprint) {
+            return Answer::Reply("yes".into());
+        }
+        let kind = prompt
+            .lines()
+            .find(|l| l.contains("key fingerprint is"))
+            .and_then(|l| l.split_whitespace().next())
+            .unwrap_or("");
+        return Answer::UnknownHost(format!("{kind} {fingerprint}").trim().to_owned());
+    }
+    if lower.contains("password") || lower.contains("passphrase") {
+        return secret
+            .filter(|s| !s.is_empty())
+            .map(|s| Answer::Reply(s.to_owned()))
+            .unwrap_or(Answer::Decline);
+    }
+    Answer::Decline
 }
 
 const RPC: &str = "PATH=\"$HOME/.local/bin:$PATH\"; exec cloudmcp rpc";
 
 /// One management call on a node, the remote form of the window's own commands.
-async fn rpc(host: &str, cmd: &str, args: Value) -> AppResult<Value> {
+async fn rpc(node: &Node, cmd: &str, args: Value) -> AppResult<Value> {
     let line = json!({ "cmd": cmd, "args": args }).to_string();
     let timeout = match cmd {
         "cloudflare_setup" | "proxy_test" => Duration::from_secs(180),
         _ => Duration::from_secs(60),
     };
-    let out = run(host, RPC, &line, timeout).await?;
+    let ssh = Ssh {
+        node,
+        secret: None,
+        host_key: None,
+        report: None,
+    };
+    let out = ssh.run(RPC, &line, timeout).await?;
     let reply: Value = serde_json::from_str(out.trim())
         .map_err(|_| format!("远端响应无效：{}", crate::store::clipped(out.trim(), 200)))?;
     match reply.get("err").and_then(Value::as_str) {
@@ -145,43 +447,82 @@ async fn rpc(host: &str, cmd: &str, args: Value) -> AppResult<Value> {
     }
 }
 
+/// The saved node a window target refers to, with the window's unsaved edits on top, so a form
+/// can test a connection before saving it.
+fn resolve(store: &Store, target: &Target) -> AppResult<Node> {
+    let mut node = tidy(target.node.clone())?;
+    if let Ok(saved) = find(store, &node.id) {
+        // A saved secret stays usable while the auth kind is unchanged.
+        node.has_secret = saved.has_secret && saved.auth == node.auth;
+    } else {
+        node.has_secret = false;
+    }
+    Ok(node)
+}
+
 #[tauri::command]
 pub fn node_list(state: State<'_, Arc<Store>>) -> Value {
     json!(load(&state))
 }
 
 #[tauri::command]
-pub fn node_save(state: State<'_, Arc<Store>>, node: Node) -> AppResult<Node> {
-    check_host(&node.host)?;
+pub async fn node_save(state: State<'_, Arc<Store>>, node: Target) -> AppResult<Node> {
     let mut nodes = load(&state);
-    let name = node.name.trim();
-    let mut node = Node {
-        id: node.id,
-        name: if name.is_empty() {
-            node.host.trim().to_owned()
-        } else {
-            name.to_owned()
-        },
-        host: node.host.trim().to_owned(),
-    };
-    if let Some(slot) = nodes
-        .iter_mut()
-        .find(|n| n.id == node.id && !node.id.is_empty())
-    {
-        *slot = node.clone();
-    } else {
-        if nodes.iter().any(|n| n.host == node.host) {
+    let mut saved = resolve(&state, &node)?;
+    let existing = nodes
+        .iter()
+        .position(|n| n.id == saved.id && !saved.id.is_empty());
+    if existing.is_none() {
+        if nodes.iter().any(|n| label(n) == label(&saved)) {
             return Err("该主机已添加".into());
         }
-        node.id = uuid::Uuid::new_v4().to_string();
-        nodes.push(node.clone());
+        saved.id = uuid::Uuid::new_v4().to_string();
+    }
+    match saved.auth {
+        Auth::Config => secret_delete(&saved.id),
+        _ => match node.secret.as_deref() {
+            Some(secret) if !secret.is_empty() => {
+                secret_set(&saved.id, secret)?;
+                saved.has_secret = true;
+            }
+            _ if !saved.has_secret => secret_delete(&saved.id),
+            _ => {}
+        },
+    }
+    if saved.auth == Auth::Password && !saved.has_secret {
+        return Err("请填写密码".into());
+    }
+    if let Some(index) = existing {
+        // Sign in afresh with the new settings.
+        Ssh {
+            node: &nodes[index],
+            secret: None,
+            host_key: None,
+            report: None,
+        }
+        .close()
+        .await;
+        nodes[index] = saved.clone();
+    } else {
+        nodes.push(saved.clone());
     }
     store_nodes(&state, &nodes)?;
-    Ok(node)
+    Ok(saved)
 }
 
 #[tauri::command]
-pub fn node_remove(state: State<'_, Arc<Store>>, id: String) -> AppResult<()> {
+pub async fn node_remove(state: State<'_, Arc<Store>>, id: String) -> AppResult<()> {
+    if let Ok(node) = find(&state, &id) {
+        Ssh {
+            node: &node,
+            secret: None,
+            host_key: None,
+            report: None,
+        }
+        .close()
+        .await;
+    }
+    secret_delete(&id);
     let nodes: Vec<Node> = load(&state).into_iter().filter(|n| n.id != id).collect();
     store_nodes(&state, &nodes)
 }
@@ -218,16 +559,51 @@ pub fn ssh_hosts() -> Vec<String> {
     hosts
 }
 
-/// Connects to a host and reports its system, architecture and installed CloudMCP version.
+/// Private keys in `~/.ssh`, for the key file picker.
 #[tauri::command]
-pub async fn node_probe(host: String) -> AppResult<Value> {
-    let out = run(
-        &host,
-        "PATH=\"$HOME/.local/bin:$PATH\"; uname -s; uname -m; (cloudmcp version 2>/dev/null || true); (command -v cloudflared >/dev/null && echo cloudflared || true)",
-        "",
-        Duration::from_secs(30),
-    )
-    .await?;
+pub fn ssh_keys() -> Vec<String> {
+    let Some(home) = dirs::home_dir() else {
+        return vec![];
+    };
+    let Ok(entries) = std::fs::read_dir(home.join(".ssh")) else {
+        return vec![];
+    };
+    let mut keys: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter(|e| {
+            std::fs::read_to_string(e.path())
+                .map(|t| t.starts_with("-----BEGIN") && t.contains("PRIVATE KEY"))
+                .unwrap_or(false)
+        })
+        .map(|e| format!("~/.ssh/{}", e.file_name().to_string_lossy()))
+        .collect();
+    keys.sort();
+    keys
+}
+
+const PROBE: &str = "PATH=\"$HOME/.local/bin:$PATH\"; uname -s; uname -m; (cloudmcp version 2>/dev/null || true); (command -v cloudflared >/dev/null && echo cloudflared || true)";
+
+/// Connects to a node (saved or still in the form) and reports its system, architecture and
+/// installed CloudMCP version. An unknown host key comes back as an error starting with
+/// `HOSTKEY:` and its fingerprint; the window asks the user and calls again with `host_key` set.
+#[tauri::command]
+pub async fn node_probe(state: State<'_, Arc<Store>>, node: Target) -> AppResult<Value> {
+    let resolved = resolve(&state, &node)?;
+    let report = control_dir()?.join(format!("hostkey-{}", uuid::Uuid::new_v4()));
+    let ssh = Ssh {
+        node: &resolved,
+        secret: node.secret.as_deref().filter(|s| !s.is_empty()),
+        host_key: node.host_key.as_deref(),
+        report: Some(report.clone()),
+    };
+    // A form test must sign in with what the form holds, not ride a connection opened earlier.
+    if node.secret.is_some() || node.host_key.is_some() || find(&state, &resolved.id).is_err() {
+        ssh.close().await;
+    }
+    let out = ssh.run(PROBE, "", Duration::from_secs(30)).await;
+    let _ = std::fs::remove_file(&report);
+    let out = out?;
     let lines: Vec<&str> = out.lines().map(str::trim).collect();
     let version = lines
         .iter()
@@ -243,9 +619,10 @@ pub async fn node_probe(host: String) -> AppResult<Value> {
 }
 
 /// Installs or upgrades CloudMCP (this app's version) and, when missing, cloudflared into
-/// `~/.local/bin` on the host, then enables the systemd user service.
+/// `~/.local/bin` on the node, then enables the systemd user service.
 #[tauri::command]
-pub async fn node_install(host: String) -> AppResult<Value> {
+pub async fn node_install(state: State<'_, Arc<Store>>, id: String) -> AppResult<Value> {
+    let node = find(&state, &id)?;
     let version = env!("CARGO_PKG_VERSION");
     let script = format!(
         r#"set -e
@@ -270,8 +647,87 @@ fi
 "$bin/cloudmcp" version
 "#
     );
-    let out = run(&host, "sh -s", &script, Duration::from_secs(300)).await?;
+    let ssh = Ssh {
+        node: &node,
+        secret: None,
+        host_key: None,
+        report: None,
+    };
+    let out = ssh.run("sh -s", &script, Duration::from_secs(300)).await?;
     Ok(json!({ "version": out.trim().strip_prefix("cloudmcp ").unwrap_or(out.trim()) }))
+}
+
+/// The key this app installs on nodes for password-free sign-in. It is CloudMCP's own key, so the
+/// user's default keys are never created or changed.
+fn app_key() -> AppResult<PathBuf> {
+    let home = dirs::home_dir().ok_or("找不到主目录")?;
+    let dir = home.join(".ssh");
+    let key = dir.join("cloudmcp_ed25519");
+    if !key.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(&dir).map_err(err)?;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let status = std::process::Command::new("/usr/bin/ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "cloudmcp", "-f"])
+            .arg(&key)
+            .stdin(Stdio::null())
+            .status()
+            .map_err(|e| format!("无法生成密钥：{e}"))?;
+        if !status.success() {
+            return Err("生成密钥失败".into());
+        }
+    }
+    Ok(key)
+}
+
+/// Adds this app's public key to the node's `authorized_keys` over the current (password)
+/// connection, checks that the key signs in, then switches the node to it and forgets the
+/// password.
+#[tauri::command]
+pub async fn node_install_key(state: State<'_, Arc<Store>>, id: String) -> AppResult<Node> {
+    let node = find(&state, &id)?;
+    let key = app_key()?;
+    let public = std::fs::read_to_string(key.with_extension("pub"))
+        .map_err(|e| format!("无法读取公钥：{e}"))?;
+    let public = public.trim();
+    if public.contains(['\n', '\'']) {
+        return Err("公钥格式无效".into());
+    }
+    let script = format!(
+        "umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && (grep -qxF '{public}' ~/.ssh/authorized_keys || printf '%s\\n' '{public}' >> ~/.ssh/authorized_keys)"
+    );
+    let ssh = Ssh {
+        node: &node,
+        secret: None,
+        host_key: None,
+        report: None,
+    };
+    ssh.run(&script, "", Duration::from_secs(30)).await?;
+    ssh.close().await;
+    let switched = Node {
+        auth: Auth::Key,
+        key_path: Some("~/.ssh/cloudmcp_ed25519".into()),
+        has_secret: false,
+        ..node.clone()
+    };
+    let check = Ssh {
+        node: &switched,
+        secret: None,
+        host_key: None,
+        report: None,
+    };
+    if let Err(error) = check.run("true", "", Duration::from_secs(30)).await {
+        return Err(format!(
+            "公钥已写入，但用它登录失败（{error}）。服务器可能禁用了公钥登录，已保留密码登录"
+        ));
+    }
+    let mut nodes = load(&state);
+    if let Some(slot) = nodes.iter_mut().find(|n| n.id == id) {
+        *slot = switched.clone();
+    }
+    store_nodes(&state, &nodes)?;
+    secret_delete(&id);
+    Ok(switched)
 }
 
 /// A page call for a remote node. A Cloudflare login opens the authorization link here on the Mac
@@ -284,7 +740,7 @@ pub async fn node_call(
     args: Option<Value>,
 ) -> AppResult<Value> {
     let node = find(&state, &node)?;
-    let result = rpc(&node.host, &command, args.unwrap_or_else(|| json!({}))).await?;
+    let result = rpc(&node, &command, args.unwrap_or_else(|| json!({}))).await?;
     if command == "cloudflare_login" {
         if let Some(url) = result.get("url").and_then(Value::as_str) {
             if !url.starts_with("https://") {
@@ -296,7 +752,7 @@ pub async fn node_call(
             let deadline = std::time::Instant::now() + Duration::from_secs(600);
             while std::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                let status = rpc(&node.host, "cloudflare_status", json!({})).await?;
+                let status = rpc(&node, "cloudflare_status", json!({})).await?;
                 if status["logged_in"] == json!(true) {
                     return Ok(Value::Null);
                 }
@@ -306,4 +762,91 @@ pub async fn node_call(
         return Ok(Value::Null);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOST_PROMPT: &str = "The authenticity of host '10.0.0.5 (10.0.0.5)' can't be established.\nED25519 key fingerprint is SHA256:abcDEF123+/xyz.\nThis key is not known by any other names.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ";
+
+    #[test]
+    fn askpass_answers_secrets_and_only_approved_host_keys() {
+        assert_eq!(
+            askpass_answer("root@10.0.0.5's password: ", Some("pw"), None),
+            Answer::Reply("pw".into())
+        );
+        assert_eq!(
+            askpass_answer("(root@10.0.0.5) Password: ", Some("pw"), None),
+            Answer::Reply("pw".into())
+        );
+        assert_eq!(
+            askpass_answer(
+                "Enter passphrase for key '/Users/a/.ssh/id': ",
+                Some("pp"),
+                None
+            ),
+            Answer::Reply("pp".into())
+        );
+        assert_eq!(
+            askpass_answer("root@h's password: ", None, None),
+            Answer::Decline
+        );
+        assert_eq!(
+            askpass_answer(HOST_PROMPT, Some("pw"), None),
+            Answer::UnknownHost("ED25519 SHA256:abcDEF123+/xyz".into())
+        );
+        assert_eq!(
+            askpass_answer(HOST_PROMPT, None, Some("SHA256:other")),
+            Answer::UnknownHost("ED25519 SHA256:abcDEF123+/xyz".into())
+        );
+        assert_eq!(
+            askpass_answer(HOST_PROMPT, None, Some("SHA256:abcDEF123+/xyz")),
+            Answer::Reply("yes".into())
+        );
+        assert_eq!(
+            askpass_answer("Verification code: ", Some("pw"), None),
+            Answer::Decline
+        );
+    }
+
+    fn node(auth: Auth) -> Node {
+        Node {
+            id: String::new(),
+            name: String::new(),
+            host: " 10.0.0.5 ".into(),
+            port: Some(2222),
+            user: Some(" root ".into()),
+            auth,
+            key_path: Some("/nonexistent".into()),
+            has_secret: true,
+        }
+    }
+
+    #[test]
+    fn tidy_checks_fields_and_names_the_node() {
+        let n = tidy(node(Auth::Password)).unwrap();
+        assert_eq!(n.host, "10.0.0.5");
+        assert_eq!(n.user.as_deref(), Some("root"));
+        assert_eq!(n.key_path, None);
+        assert_eq!(n.name, "root@10.0.0.5:2222");
+        assert!(!tidy(node(Auth::Config)).unwrap().has_secret);
+        assert!(tidy(node(Auth::Key)).is_err());
+        let mut bad = node(Auth::Password);
+        bad.host = "-oProxyCommand=x".into();
+        assert!(tidy(bad).is_err());
+        let mut bad = node(Auth::Password);
+        bad.user = Some("a b".into());
+        assert!(tidy(bad).is_err());
+        let mut bad = node(Auth::Password);
+        bad.port = Some(0);
+        assert!(tidy(bad).is_err());
+    }
+
+    #[test]
+    fn old_nodes_still_load() {
+        let old: Vec<Node> =
+            serde_json::from_str(r#"[{"id":"a","name":"box","host":"me@box"}]"#).unwrap();
+        assert!(old[0].auth == Auth::Config && old[0].port.is_none() && !old[0].has_secret);
+    }
 }
