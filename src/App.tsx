@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Activity, BookOpen, FolderKey, Info, ListChecks, Bot, Plug, SlidersHorizontal, Stethoscope, type LucideIcon } from 'lucide-react';
+import { Activity, BookOpen, FolderKey, Info, ListChecks, Bot, Plug, ShieldCheck, SlidersHorizontal, Stethoscope, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { AboutPage } from './components/AboutPage';
 import { UpdateDialog } from './components/AppUpdateRow';
@@ -10,6 +10,7 @@ import { ExecutionPage } from './components/ExecutionPage';
 import { ExecutionTable } from './components/ExecutionTable';
 import { Logo } from './components/Logo';
 import { McpPage } from './components/McpPage';
+import { PermissionsPage } from './components/PermissionsPage';
 import { PromptsPage } from './components/PromptsPage';
 import { SkillsPage } from './components/SkillsPage';
 import { SettingsPage } from './components/SettingsPage';
@@ -26,7 +27,7 @@ import { RemoteFolderDialog } from './components/RemoteFolderDialog';
 import { runningCount } from './lib/executions';
 import type { Execution } from './types';
 
-type Page = 'status' | 'directories' | 'mcp' | 'skills' | 'prompts' | 'executions' | 'diagnostics' | 'settings' | 'about';
+type Page = 'status' | 'directories' | 'mcp' | 'skills' | 'prompts' | 'executions' | 'diagnostics' | 'permissions' | 'settings' | 'about';
 type View =
   | { page: Page }
   | { page: 'execution'; workspace: string; runId: string; back: 'executions' | 'diagnostics' };
@@ -59,6 +60,7 @@ const navGroups: Array<{ label: string; items: NavItem[] }> = [
     label: '应用',
     items: [
       { id: 'settings', label: '设置', icon: SlidersHorizontal },
+      { id: 'permissions', label: '系统权限', icon: ShieldCheck },
       { id: 'about', label: '关于', icon: Info },
     ],
   },
@@ -158,6 +160,7 @@ export function App() {
         {view.page === 'diagnostics' && <DiagnosticsPage data={data}
           onOpenExecutions={() => setView({ page: 'executions' })} onOpenExecution={run => openExecution(run, 'diagnostics')} />}
         {view.page === 'settings' && <SettingsPage data={data} refresh={refresh} appearance={appearance} />}
+        {view.page === 'permissions' && <PermissionsPage />}
         {view.page === 'about' && <AboutPage data={data} appUpdate={appUpdate} />}
         <UpdateDialog controller={appUpdate} />
         {view.page === 'execution' && <ExecutionPage key={view.runId} workspace={view.workspace} runId={view.runId}

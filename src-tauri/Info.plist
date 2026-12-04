@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>CloudMCP 需要发送 Apple 事件，以便远端 Agent 通过它执行的命令控制 System Events、终端等应用。</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>CloudMCP 需要访问桌面文件夹，以便远端 Agent 通过它执行的命令读取桌面文件。</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>CloudMCP 需要访问文稿文件夹，以便远端 Agent 通过它执行的命令读取文稿文件。</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>CloudMCP 需要访问下载文件夹，以便远端 Agent 通过它执行的命令读取下载的文件。</string>
+</dict>
+</plist>

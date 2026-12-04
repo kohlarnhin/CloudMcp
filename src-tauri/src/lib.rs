@@ -15,6 +15,8 @@ mod landlock;
 mod mcp;
 #[cfg(feature = "desktop")]
 mod nodes;
+#[cfg(feature = "desktop")]
+mod permissions;
 mod portal;
 mod privacy;
 mod prompts;
@@ -128,7 +130,11 @@ pub fn run() {
             nodes::node_install,
             nodes::node_install_key,
             nodes::ssh_key_read,
-            nodes::node_call
+            nodes::node_call,
+            permissions::permissions_status,
+            permissions::permission_request,
+            permissions::permission_open_settings,
+            permissions::permissions_restart
         ])
         .build(tauri::generate_context!())
         .expect("CloudMCP 启动失败")

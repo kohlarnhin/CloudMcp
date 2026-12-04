@@ -555,6 +555,7 @@ dependencies = [
  "futures-util",
  "landlock",
  "libc",
+ "objc2-core-foundation",
  "rand 0.8.8",
  "reqwest",
  "rmcp",
