@@ -1,6 +1,6 @@
 [package]
 name = "cloudmcp"
-version = "0.2.8"
+version = "0.2.9"
 description = "Scoped local MCP tools for remote agents"
 edition = "2021"
 rust-version = "1.88"
