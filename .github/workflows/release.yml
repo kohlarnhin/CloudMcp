@@ -69,17 +69,17 @@ jobs:
         id: macos-signing
         timeout-minutes: 5
         env:
+          # SHA-1 of the shared Kohlarnhin Code Signing certificate (also signs Codex Portal and Bento).
+          EXPECTED_IDENTITY: 0B678E3DB041076E7D182BB2D53C387F0D6542DB
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ -z "$MACOS_CERTIFICATE" ]]; then
-            echo "::warning::MACOS_CERTIFICATE is missing. Using ad-hoc signing for macOS."
-            echo 'identity=-' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          # Every release must carry the same certificate, or macOS treats the update as another app
+          # and asks again for privacy permissions and keychain access.
+          : "${MACOS_CERTIFICATE:?Set MACOS_CERTIFICATE to the Kohlarnhin Code Signing certificate}"
           : "${MACOS_CERTIFICATE_PASSWORD:?Set MACOS_CERTIFICATE_PASSWORD for the signing certificate}"
 
           umask 077
@@ -119,6 +119,10 @@ jobs:
             echo '::error::Expected one valid Kohlarnhin Code Signing identity in the temporary keychain.'
             exit 1
           fi
+          if [[ "$IDENTITY" != "$EXPECTED_IDENTITY" ]]; then
+            echo "::error::The certificate's SHA-1 is $IDENTITY, expected $EXPECTED_IDENTITY (Kohlarnhin Code Signing)."
+            exit 1
+          fi
           printf 'identity=%s\n' "$IDENTITY" >> "$GITHUB_OUTPUT"
 
       - name: Build DMG and signed update archive
@@ -152,13 +156,11 @@ jobs:
           # permissions and keychain access granted to one version carry over to the next.
           dr=$(codesign -d -r- "$app" 2>&1)
           printf '%s\n' "$dr"
-          if [[ "$SIGNING_IDENTITY" != "-" ]]; then
-            if [[ "$dr" == *cdhash* || "$dr" != *"certificate leaf"* ]]; then
-              echo '::error::Expected a designated requirement tied to the leaf certificate.'
-              exit 1
-            fi
-            codesign --verify --strict -R="identifier \"dev.cloudmcp.desktop\" and certificate leaf = H\"$SIGNING_IDENTITY\"" "$app"
+          if [[ "$dr" == *cdhash* || "$dr" != *"certificate leaf"* ]]; then
+            echo '::error::Expected a designated requirement tied to the leaf certificate.'
+            exit 1
           fi
+          codesign --verify --strict -R="identifier \"dev.cloudmcp.desktop\" and certificate leaf = H\"$SIGNING_IDENTITY\"" "$app"
           dmg=("$bundle"/dmg/*.dmg)
           test "${#dmg[@]}" -eq 1
           hdiutil verify "${dmg[0]}"

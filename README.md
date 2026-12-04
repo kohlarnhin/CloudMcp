@@ -41,6 +41,7 @@ pnpm tauri dev
 构建内置 cloudflared 的 macOS 应用：
 
 ```sh
+source scripts/macos-signing-identity.sh   # 用钥匙串里的 Kohlarnhin Code Signing 证书签名，没有则临时签名
 pnpm tauri build --bundles app --config src-tauri/tauri.macos-bundle.conf.json
 ```
 

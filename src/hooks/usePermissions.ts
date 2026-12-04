@@ -64,7 +64,8 @@ export function usePermissions(enabled: boolean) {
   const getStatus = (permission: Permission): PermissionStatus => {
     const checked = statuses?.[permission] ?? 'unknown';
     if (checked === 'granted') return checked;
-    if (permission === 'screenCapture' && screenCaptureChange !== null) return screenCaptureChange;
+    // After opening Settings the grant can only be confirmed by a restart, unless a check says denied.
+    if (permission === 'screenCapture' && screenCaptureChange !== null && checked !== 'denied') return screenCaptureChange;
     if (isFolder(permission)) return folderChecks[permission] ?? checked;
     return checked;
   };
@@ -101,7 +102,8 @@ export function usePermissions(enabled: boolean) {
         const result = await invoke<PermissionStatus>('permission_request', { permission });
         if (isFolder(permission)) {
           setFolderChecks(current => ({ ...current, [permission]: result }));
-        } else if (permission === 'screenCapture' && result !== 'unknown') {
+        } else if (permission === 'screenCapture' && result === 'granted') {
+          // Only a grant needs a restart; a refusal keeps the checked status.
           setScreenCaptureChange(result);
         }
         await refresh();

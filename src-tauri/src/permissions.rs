@@ -78,24 +78,30 @@ pub(crate) async fn permission_open_settings(permission: Permission) -> Result<(
     }
 }
 
-/// Restarts the app so a newly granted permission (screen recording) takes effect. Running
-/// commands are stopped first, the same as quitting.
+/// Restarts the app so a newly granted permission (screen recording) takes effect. The service,
+/// tunnel and running commands are stopped first, and the restart waits up to a few seconds for
+/// the local port to be released so the new instance can listen on it again.
 #[tauri::command]
 pub(crate) async fn permissions_restart(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         use tauri::Manager;
-        let store = app.state::<std::sync::Arc<crate::store::Store>>();
-        store.cancel_commands();
-        {
-            let live = store.live.lock().unwrap();
-            if let Some(c) = &live.server {
-                c.cancel();
-            }
-            if let Some(c) = &live.tunnel {
-                c.cancel();
+        let store = app
+            .state::<std::sync::Arc<crate::store::Store>>()
+            .inner()
+            .clone();
+        let port = store.live.lock().unwrap().port;
+        crate::server::stop(&store);
+        if let Some(port) = port {
+            for _ in 0..30 {
+                if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
+        // Gives the tunnel supervisor a moment to terminate cloudflared after its cancel.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         tauri::async_runtime::spawn_blocking(move || {
             app.restart();
         })

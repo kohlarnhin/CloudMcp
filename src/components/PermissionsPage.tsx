@@ -36,7 +36,7 @@ export function PermissionsPage() {
     <header className="dash-page-heading">
       <div>
         <h1>系统权限</h1>
-        <p className="dash-page-description">远端 Agent 通过 CloudMCP 运行的命令继承这些权限。应用使用固定证书签名，更新后无需重新授权。</p>
+        <p className="dash-page-description">CloudMCP 直接运行的命令（command_exec）继承这些权限，仍受沙箱和授权目录限制；经 Codex Portal 后台执行的 Codex 以 Codex Portal 的权限为准。应用使用固定证书签名，更新后无需重新授权。</p>
       </div>
       {!permissions.unsupported && <button type="button" className="h1-button" disabled={permissions.isChecking || permissions.isActing}
         onClick={permissions.recheckAll} data-permissions-recheck>
@@ -54,7 +54,8 @@ export function PermissionsPage() {
             const status = permissions.getStatus(id);
             const restart = id === 'screenCapture' && permissions.screenCaptureNeedsRestart;
             const chip = restart && status === 'granted' ? { label: '需重启', variant: 'warning' as const } : STATUS[status];
-            const canRequest = id !== 'fullDiskAccess' && status !== 'granted';
+            // A refused Apple Events prompt is not asked again, so Settings is the only way back.
+            const canRequest = id !== 'fullDiskAccess' && status !== 'granted' && !(id === 'automation' && status === 'denied');
             return <div key={id} className="h1-list-row" data-permission={id}>
               <div className="flex min-w-0 items-center gap-3">
                 <Icon size={16} strokeWidth={1.8} className="shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -66,7 +67,7 @@ export function PermissionsPage() {
               <div className="flex shrink-0 items-center gap-2">
                 {!permissions.isReady ? <Loader2 className="size-4 animate-spin text-muted-foreground" /> : <Badge variant={chip.variant}>{chip.label}</Badge>}
                 {restart && <button type="button" className="h1-tag" disabled={disabled} title={status === 'granted' ? '重启后授权生效' : '在系统设置中授权后重启即可'}
-                  onClick={() => void permissions.restart()}>重启生效</button>}
+                  onClick={() => { if (window.confirm('重启会中断 MCP 服务和正在运行的命令，确定重启 CloudMCP？')) void permissions.restart(); }}>重启生效</button>}
                 {restart && status === 'granted' ? null : canRequest
                   ? <button type="button" className="h1-tag" disabled={disabled} aria-label={`请求授权（${name}）`}
                     onClick={() => void permissions.act(id, 'request')}>{status === 'denied' ? '前往授权' : '请求授权'}</button>
