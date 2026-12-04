@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { homeDir, join } from '@tauri-apps/api/path';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { ChevronsUpDown, FolderOpen, KeyRound, Laptop, Loader2, Pencil, Plus, Server, ShieldQuestion, Trash2 } from 'lucide-react';
@@ -71,13 +71,25 @@ function NodesDialog({ nodes, setNodes, onClose }: { nodes: Node[]; setNodes: (n
   useEffect(() => {
     for (const node of nodes) if (probes[node.id] === undefined) void probe(node);
   }, [nodes]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Every node needs cloudflared for its public address: add it once on its own when it is missing.
+  const autoInstalled = useRef(new Set<string>());
+  useEffect(() => {
+    if (busy) return;
+    const node = nodes.find(n => {
+      const result = probes[n.id];
+      return typeof result === 'object' && result.version && !result.cloudflared && !autoInstalled.current.has(n.id);
+    });
+    if (!node) return;
+    autoInstalled.current.add(node.id);
+    void install(node);
+  }, [probes, busy]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const install = async (node: Node) => {
     setBusy(node.id);
     try {
       const result = await native<{ version: string }>('node_install', { id: node.id });
       toast.success(`${node.name} 已安装 CloudMCP ${result.version}`);
-      setProbes(current => ({ ...current, [node.id]: { ...(current[node.id] as Probe), version: result.version } }));
+      setProbes(current => ({ ...current, [node.id]: { ...(current[node.id] as Probe), version: result.version, cloudflared: true } }));
     } catch (error) {
       toast.error(message(error));
     } finally {
@@ -131,9 +143,9 @@ function NodesDialog({ nodes, setNodes, onClose }: { nodes: Node[]; setNodes: (n
           return <NodeRow key={node.id} icon={<Server size={15} />} name={node.name} detail={`${nodeAddress(node)} · ${info}`}
             selected={activeNode === node.id} onSelect={ready ? () => switchNode(node.id) : undefined}
             actions={<>
-              {typeof result === 'object' && (!result.version || outdated) && <Button size="sm" variant="outline" disabled={!!busy}
+              {typeof result === 'object' && (!result.version || outdated || !result.cloudflared) && <Button size="sm" variant="outline" disabled={!!busy}
                 onClick={() => { void install(node); }}>
-                {busy === node.id && <Loader2 className="animate-spin" />}{result.version ? `升级到 v${result.latest}` : '安装'}
+                {busy === node.id && <Loader2 className="animate-spin" />}{!result.version ? '安装' : outdated ? `升级到 v${result.latest}` : '安装 cloudflared'}
               </Button>}
               {node.auth === 'password' && typeof result === 'object' && <Button size="icon-sm" variant="ghost" disabled={!!busy}
                 title="安装 CloudMCP 专用公钥，改为免密登录" aria-label={`为 ${node.name} 配置免密登录`}
@@ -296,7 +308,7 @@ function NodeForm({ initial, busy, setBusy, onSaved, onCancel }: {
       {form.auth === 'password' ? '密码保存在 macOS 钥匙串。添加后可一键安装专用公钥，改为免密登录。'
         : form.auth === 'key' ? '私钥和口令都保存在 macOS 钥匙串，之后不再依赖原文件。'
         : '使用 ~/.ssh/config、ssh-agent 和默认密钥登录。'}
-      {!editing && ' 未安装时会自动下载与本机相同版本的 CloudMCP 和 cloudflared，并以 systemd 用户服务常驻。'}
+      {!editing && ' 会自动下载与本机相同版本的 CloudMCP 和 cloudflared（缺哪个装哪个），并以 systemd 用户服务常驻。'}
     </p>
     <div className="flex justify-end gap-2">
       {onCancel && <Button type="button" variant="ghost" disabled={locked} onClick={onCancel}>取消</Button>}

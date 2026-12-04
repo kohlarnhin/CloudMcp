@@ -905,8 +905,10 @@ pub async fn node_probe(state: State<'_, Arc<Store>>, node: Target) -> AppResult
     }))
 }
 
-/// Installs or upgrades CloudMCP (this app's version) and, when missing, cloudflared into
-/// `~/.local/bin` on the node, then enables the systemd user service.
+/// Installs or upgrades CloudMCP (this app's version) and cloudflared, which every node needs for
+/// its public address, into `~/.local/bin` on the node, then enables the systemd user service.
+/// Whatever is already in place is skipped, so this also just adds a missing cloudflared. Both
+/// downloads finish before anything on the node is replaced, and a failure names its reason.
 #[tauri::command]
 pub async fn node_install(state: State<'_, Arc<Store>>, id: String) -> AppResult<Value> {
     let node = find(&state, &id)?;
@@ -919,18 +921,35 @@ case "$(uname -m)" in
   aarch64|arm64) a=aarch64; c=arm64;;
   *) echo "不支持的架构 $(uname -m)" >&2; exit 1;;
 esac
-fetch() {{ if command -v curl >/dev/null 2>&1; then curl -fsSL "$1" -o "$2"; else wget -qO "$2" "$1"; fi; }}
 bin="$HOME/.local/bin"; mkdir -p "$bin"; t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+fetch() {{
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 20 --retry 3 --retry-delay 3 "$2" -o "$3" 2>"$t/err" && return 0
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 30 -t 4 -O "$3" "$2" 2>"$t/err" && return 0
+  else
+    echo "下载 $1 失败：主机上没有 curl 或 wget" >&2; exit 1
+  fi
+  echo "下载 $1 失败：$(tail -n 1 "$t/err" 2>/dev/null)。请确认主机能访问 GitHub" >&2; exit 1
+}}
+export PATH="$bin:$PATH"
 name="cloudmcp_{version}_linux_$a"
-fetch "{REPO}/releases/download/{version}/$name.tar.gz" "$t/c.tgz" || {{ echo "下载 CloudMCP {version} 失败" >&2; exit 1; }}
-tar -xzf "$t/c.tgz" -C "$t"
-systemctl --user stop cloudmcp >/dev/null 2>&1 || true
-pkill -f "^$bin/cloudmcp( --data-dir [^ ]+)? serve" >/dev/null 2>&1 || true
-install -m 755 "$t/$name/cloudmcp" "$bin/cloudmcp"
-if ! PATH="$bin:$PATH" command -v cloudflared >/dev/null 2>&1; then
-  fetch "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$c" "$t/cloudflared" && install -m 755 "$t/cloudflared" "$bin/cloudflared" || echo "cloudflared 安装失败，可稍后手动安装" >&2
+if [ "$(cloudmcp version 2>/dev/null)" != "cloudmcp {version}" ]; then
+  fetch "CloudMCP {version}" "{REPO}/releases/download/{version}/$name.tar.gz" "$t/c.tgz"
+  tar -xzf "$t/c.tgz" -C "$t"
 fi
-"$bin/cloudmcp" service install --enable >&2 || echo "未能启用 systemd 服务，将按需启动" >&2
+if ! command -v cloudflared >/dev/null 2>&1; then
+  fetch cloudflared "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$c" "$t/cloudflared"
+  chmod 755 "$t/cloudflared"
+  "$t/cloudflared" --version >/dev/null 2>&1 || {{ echo "下载的 cloudflared 无法运行" >&2; exit 1; }}
+  install -m 755 "$t/cloudflared" "$bin/cloudflared"
+fi
+if [ -f "$t/$name/cloudmcp" ]; then
+  systemctl --user stop cloudmcp >/dev/null 2>&1 || true
+  pkill -f "^$bin/cloudmcp( --data-dir [^ ]+)? serve" >/dev/null 2>&1 || true
+  install -m 755 "$t/$name/cloudmcp" "$bin/cloudmcp"
+  "$bin/cloudmcp" service install --enable >&2 || echo "未能启用 systemd 服务，将按需启动" >&2
+fi
 "$bin/cloudmcp" version
 "#
     );
@@ -942,7 +961,7 @@ fi
         report: None,
         fresh: false,
     };
-    let out = ssh.run("sh -s", &script, Duration::from_secs(300)).await?;
+    let out = ssh.run("sh -s", &script, Duration::from_secs(900)).await?;
     Ok(json!({ "version": out.trim().strip_prefix("cloudmcp ").unwrap_or(out.trim()) }))
 }
 
