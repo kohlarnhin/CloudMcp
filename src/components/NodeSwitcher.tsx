@@ -12,7 +12,7 @@ import { SegmentedControl } from './ui/segmented-control';
 
 type Auth = 'config' | 'password' | 'key';
 interface Node {
-  id: string; name: string; host: string; port?: number; user?: string; auth?: Auth; has_secret?: boolean; has_key?: boolean; key_fingerprint?: string;
+  id: string; name: string; host: string; port?: number; user?: string; auth?: Auth; has_secret?: boolean; has_key?: boolean; key_path?: string; key_fingerprint?: string;
 }
 interface Probe { os: string; arch: string; version: string | null; cloudflared: boolean; latest: string }
 interface Form {
@@ -158,7 +158,7 @@ function toForm(node: Node): Form {
   return {
     id: node.id, name: node.name, host: node.host, port: node.port ? String(node.port) : '', user: node.user ?? '',
     auth: node.auth ?? 'config', key: '', secret: '', has_secret: !!node.has_secret,
-    has_key: !!node.has_key, key_fingerprint: node.key_fingerprint,
+    has_key: !!(node.has_key || node.key_path), key_fingerprint: node.key_fingerprint,
   };
 }
 
