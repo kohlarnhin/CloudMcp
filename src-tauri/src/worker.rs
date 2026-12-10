@@ -106,7 +106,22 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
     let mut fallback_reason = None;
     let (mut command, _temp) = match record.spec.kind {
         Kind::Shell => {
-            let (cmd, temp) = shell::command(&store, &scope.id, &record.spec.command)?;
+            // One snapshot of the share's directories builds the sandbox and is recorded, so a
+            // later revocation of any of them stops this command.
+            let roots = match record.share_id.as_deref() {
+                Some(share) => {
+                    let roots = crate::shares::command_roots(&store, Some(share))?;
+                    let ids: Vec<String> = roots.iter().map(|s| s.id.clone()).collect();
+                    executions::change(&store, id, |r| {
+                        r.share_roots = ids;
+                        Ok(())
+                    })?;
+                    Some(roots)
+                }
+                None => None,
+            };
+            let (cmd, temp) =
+                shell::command(&store, &scope.id, &record.spec.command, roots.as_deref())?;
             (cmd, Some(temp))
         }
         Kind::Pi => (pi_command(&record, &scope.path)?, None),
@@ -270,7 +285,7 @@ async fn drive(store: Arc<Store>, id: &str) -> AppResult<()> {
     })?;
     store.audit(
         "execution.end",
-        &scope.name,
+        &executions::audit_target(&store, &final_record, &scope.name),
         final_record.status == Status::Succeeded,
     );
     Ok(())
@@ -427,7 +442,7 @@ async fn run_child(
             result=child.wait()=>break (result.map_err(err)?,None),
             _=interval.tick()=>{
                 let current=executions::load(store,id)?;
-                let reason=if current.cancel_reason.is_some() || store.scope(&record.scope_id).is_err(){Some(Status::Cancelled)}
+                let reason=if current.cancel_reason.is_some() || store.scope(&record.scope_id).is_err() || !share_may_run(store,&current){Some(Status::Cancelled)}
                     else if started.elapsed().as_secs()>=record.timeout_seconds{Some(Status::TimedOut)}else{None};
                 if let Some(reason)=reason {break (stop_child(&mut child,pid,remote).await?,Some(reason));}
                 if last_heartbeat.elapsed()>=Duration::from_secs(2){
@@ -1169,6 +1184,22 @@ esac
     }
 }
 
+/// A share's execution keeps running only while the share is active and may still execute in
+/// every directory its sandbox was built with; otherwise it stops at the next check.
+fn share_may_run(store: &Store, record: &executions::Record) -> bool {
+    let Some(id) = record.share_id.as_deref() else {
+        return true;
+    };
+    match crate::shares::command_roots(store, Some(id)) {
+        Ok(roots) => {
+            let now: Vec<&str> = roots.iter().map(|s| s.id.as_str()).collect();
+            record.share_roots.iter().all(|r| now.contains(&r.as_str()))
+                && now.contains(&record.scope_id.as_str())
+        }
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod pi_tests {
     use super::{event, pi_text};
@@ -1205,6 +1236,7 @@ mod pi_tests {
                 json!({"workspace":"w","request_id":"r1","prompt":"改一下","wait_seconds":0}),
             )
             .unwrap(),
+            None,
         )
         .await
         .unwrap();
@@ -1232,6 +1264,7 @@ mod pi_tests {
         let resumed = executions::pi(
             store.clone(),
             serde_json::from_value(json!({"workspace":"w","request_id":"r2","prompt":"继续","session_id":"unknown-session","wait_seconds":0})).unwrap(),
+            None,
         )
         .await;
         assert!(resumed.unwrap_err().contains("已登记"));

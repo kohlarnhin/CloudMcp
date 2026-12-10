@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Activity, BookOpen, FolderKey, Info, ListChecks, Bot, Plug, ShieldCheck, SlidersHorizontal, Stethoscope, type LucideIcon } from 'lucide-react';
+import { Activity, BookOpen, FolderKey, Info, ListChecks, Bot, Plug, Share2, ShieldCheck, SlidersHorizontal, Stethoscope, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { AboutPage } from './components/AboutPage';
 import { UpdateDialog } from './components/AppUpdateRow';
@@ -14,6 +14,7 @@ import { PermissionsPage } from './components/PermissionsPage';
 import { PromptsPage } from './components/PromptsPage';
 import { SkillsPage } from './components/SkillsPage';
 import { SettingsPage } from './components/SettingsPage';
+import { SharesPage } from './components/SharesPage';
 import { SidebarStatus } from './components/SidebarStatus';
 import { StatusPage } from './components/StatusPage';
 import { Alert, AlertDescription } from './components/ui/alert';
@@ -27,7 +28,7 @@ import { RemoteFolderDialog } from './components/RemoteFolderDialog';
 import { runningCount } from './lib/executions';
 import type { Execution } from './types';
 
-type Page = 'status' | 'directories' | 'mcp' | 'skills' | 'prompts' | 'executions' | 'diagnostics' | 'permissions' | 'settings' | 'about';
+type Page = 'status' | 'directories' | 'shares' | 'mcp' | 'skills' | 'prompts' | 'executions' | 'diagnostics' | 'permissions' | 'settings' | 'about';
 type View =
   | { page: Page }
   | { page: 'execution'; workspace: string; runId: string; back: 'executions' | 'diagnostics' };
@@ -44,6 +45,7 @@ const navGroups: Array<{ label: string; items: NavItem[] }> = [
     items: [
       { id: 'status', label: '服务状态', icon: Activity },
       { id: 'directories', label: '授权目录', icon: FolderKey },
+      { id: 'shares', label: '分享', icon: Share2 },
       { id: 'mcp', label: 'MCP 转发', icon: Plug },
       { id: 'skills', label: 'Skill', icon: BookOpen },
       { id: 'prompts', label: 'Agent', icon: Bot },
@@ -148,6 +150,7 @@ export function App() {
         {view.page === 'skills' && <SkillsPage />}
         {view.page === 'prompts' && <PromptsPage data={data} refresh={refresh} />}
         {view.page === 'directories' && <DirectoriesPage data={data} action={action} onAdd={() => { void addDirectory(); }} />}
+        {view.page === 'shares' && <SharesPage data={data} action={action} onOpenDirectories={() => setView({ page: 'directories' })} />}
         {view.page === 'executions' && <>
           <header className="dash-page-heading">
             <div>

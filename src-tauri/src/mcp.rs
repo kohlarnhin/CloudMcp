@@ -1,5 +1,6 @@
 use crate::{
     executions, files, portal, privacy,
+    shares::{Access, Level},
     store::{AppResult, Store},
 };
 use rmcp::{
@@ -29,10 +30,31 @@ pub struct Gateway {
     skills: Vec<crate::skills::Skill>,
     /// The prompt plus the part written from the Agent settings.
     instructions: String,
+    /// The owner token or the share this request came with.
+    access: Access,
     tool_router: ToolRouter<Self>,
 }
+/// Tools a share never gets: they act outside the granted directories.
+const OWNER_ONLY_TOOLS: [&str; 8] = [
+    "codex_exec",
+    "pi_exec",
+    "proxy_list",
+    "proxy_tools",
+    "proxy_call",
+    "skill_list",
+    "skill_read",
+    "codex_portal",
+];
+/// Tools a share gets only with execute access to at least one directory. Codex and Pi run with
+/// the owner's full access, so a share never gets them.
+const EXECUTE_TOOLS: [&str; 1] = ["command_exec"];
 impl Gateway {
+    /// A gateway for the owner token.
+    #[cfg(test)]
     pub fn new(store: Arc<Store>) -> Self {
+        Self::with_access(store, Access::Owner)
+    }
+    pub fn with_access(store: Arc<Store>, access: Access) -> Self {
         // 每个新会话用同一份 Agent 设置生成工具描述和提示词。
         let config = store.config();
         let codex_enabled = config.codex_enabled;
@@ -97,16 +119,93 @@ impl Gateway {
                 route.attr.description = Some(COMMAND_EXEC_DIRECT.into());
             }
         }
+        let (mut proxied, mut skills, mut instructions) = (proxied, skills, instructions);
+        if let Some(share) = access.share() {
+            for name in OWNER_ONLY_TOOLS {
+                tool_router.remove_route(name);
+            }
+            if !share.can_execute() {
+                for name in EXECUTE_TOOLS {
+                    tool_router.remove_route(name);
+                }
+            }
+            if let Some(route) = tool_router.map.get_mut("command_exec") {
+                route.attr.description = Some(SHARE_COMMAND_EXEC.into());
+            }
+            proxied.clear();
+            skills.clear();
+            // The owner's own prompt and delegation settings stay private to the owner token.
+            instructions = format!(
+                "CloudMCP gives this connection, the share \"{}\", access to some directories on another person's machine. Start with workspace_list: use a workspace's NAME as workspace, and each entry lists its permissions (read; write, create, rename and delete; execute for command_exec). Read with fs_read line mode, find code with fs_search, and change existing files with fs_edit. Calls beyond a workspace's permissions are refused, and execution tools show only the executions this share started.",
+                share.name
+            );
+        }
         Self {
             store,
             proxied,
             skills,
             instructions,
+            access,
             tool_router,
         }
     }
+    /// Refuses a call the caller's access does not cover; the owner may do anything.
+    /// For a share, also replaces the workspace name with the directory's ID, so the operation
+    /// acts on exactly the directory that was checked even if names or disk mode change meanwhile.
+    fn deny(&self, action: &str, workspace: &mut String, need: Level) -> Option<CallToolResult> {
+        match self.access.check(&self.store, workspace, need) {
+            Ok(scope) => {
+                if self.access.share().is_some() {
+                    *workspace = scope.id;
+                }
+                None
+            }
+            Err(e) => Some(self.result(action, workspace, Err(e))),
+        }
+    }
+    /// A share revoked while its request was on the way must not keep the execution it started.
+    fn launched(&self, result: AppResult<Value>) -> AppResult<Value> {
+        if self.access.current(&self.store) {
+            return result;
+        }
+        // Stop only the run this request started: a run from a new token must keep going.
+        if let Some(run) = result
+            .as_ref()
+            .ok()
+            .filter(|v| v["reused_request"] == false)
+            .and_then(|v| v["run_id"].as_str())
+        {
+            let _ = executions::stop_run(&self.store, run, "分享已停用或令牌已更新");
+        }
+        Err("分享已停用或令牌已更新".into())
+    }
+    /// Refuses a run the caller cannot see: a share sees only the executions it started.
+    fn deny_run(
+        &self,
+        action: &str,
+        workspace: &mut String,
+        run_id: &str,
+        need: Level,
+    ) -> Option<CallToolResult> {
+        self.deny(action, workspace, need).or_else(|| {
+            executions::owned_by(
+                &self.store,
+                run_id,
+                self.access.share().map(|s| s.id.as_str()),
+            )
+            .err()
+            .map(|e| self.result(action, run_id, Err(e)))
+        })
+    }
     fn result(&self, action: &str, target: &str, result: AppResult<Value>) -> CallToolResult {
-        self.store.audit(action, target, result.is_ok());
+        match self.access.share() {
+            Some(share) => self.store.audit(
+                action,
+                &format!("[分享 {}] {target}", share.name),
+                result.is_ok(),
+            ),
+            None => self.store.audit(action, target, result.is_ok()),
+        }
         match result {
             Ok(v) => CallToolResult::structured(privacy::value(v)),
             Err(e) => CallToolResult::error(vec![Content::text(privacy::text(&e))]),
@@ -199,6 +298,8 @@ struct SearchArgs {
 }
 const COMMAND_EXEC_DIRECT: &str = "Start a durably recorded shell command in an authorized directory, identified by workspace name. Codex is not the default delegate, so this is the build and delivery tool: the macOS sandbox keeps writes to authorized directories, toolchain caches and temp directories, while HOME is the user's real home with Git/SSH config, Rust (cargo, rustup), Node (pnpm, npm, yarn, bun) and Xcode command line tools available. Execution timeout defaults to the local setting (1 hour), up to 86400 seconds. wait_seconds only controls this response (0–10 seconds); a running process continues independently of HTTP and remote-agent disconnection; use execution_wait for long builds and tests. Reuse request_id on retries. Returns run_id, status and bounded output.";
 
+const SHARE_COMMAND_EXEC: &str = "Start a durably recorded shell command in a workspace this share may execute in, identified by workspace name. The command runs in the owner's system sandbox with the developer toolchain and may write only to the workspaces this share can execute in, plus temp and toolchain cache directories. Execution timeout defaults to the owner's setting, up to 86400 seconds. wait_seconds only controls this response (0–10 seconds); the process continues after HTTP disconnects; use execution_wait for long builds and tests. Reuse request_id on retries. Returns run_id, status and bounded output.";
+
 const DEFAULT_NONE_NOTE: &str = " Default delegation is none: do all of the work yourself with the file and command tools, including fixes for accepted review findings.";
 const DEFAULT_PI_NOTE: &str = " Default delegation is Pi: delegate all of the work to pi_exec with delegation=implement, including fixes for accepted review findings.";
 const DEFAULT_CODEX_NOTE: &str = " Default delegation is Codex: delegate all of the work to codex_exec with delegation=implement, including fixes for accepted review findings.";
@@ -220,35 +321,47 @@ impl Gateway {
     )]
     async fn command_exec(
         &self,
-        Parameters(p): Parameters<executions::CommandArgs>,
+        Parameters(mut p): Parameters<executions::CommandArgs>,
     ) -> CallToolResult {
         let id = p.workspace.clone();
+        if let Some(denied) = self.deny("command.exec", &mut p.workspace, Level::Execute) {
+            return denied;
+        }
         self.result(
             "command.exec",
             &id,
-            executions::command(self.store.clone(), p).await,
+            self.launched(executions::command(self.store.clone(), p, self.access.share_id()).await),
         )
     }
     #[tool(
         description = "Start or resume local Codex from an authorized workspace name. Codex has full host access by default. When enabled, --remote uses a compatible local app-server daemon for live quota monitoring in Codex Portal and the daemon launcher's macOS permissions. CloudMCP prepares the workspace and permissions on the daemon before executing and falls back to local execution if remote startup fails. Set delegation to implement for a delegated implementation or review for read-only analysis and review. Omit session_id for a new session or use a registered ID from execution_list/get to resume. A resumed run inherits its prior role when delegation is omitted. CloudMCP saves the exact session_id from thread.started. One active Codex execution per directory/session. Fetch execution_get before acceptance for the result, execution_mode and any fallback_reason. Reuse request_id for retries of the same operation."
     )]
-    async fn codex_exec(&self, Parameters(p): Parameters<executions::CodexArgs>) -> CallToolResult {
+    async fn codex_exec(
+        &self,
+        Parameters(mut p): Parameters<executions::CodexArgs>,
+    ) -> CallToolResult {
         let workspace = p.workspace.clone();
+        if let Some(denied) = self.deny("codex.exec", &mut p.workspace, Level::Execute) {
+            return denied;
+        }
         self.result(
             "codex.exec",
             &workspace,
-            executions::codex(self.store.clone(), p).await,
+            self.launched(executions::codex(self.store.clone(), p, self.access.share_id()).await),
         )
     }
     #[tool(
         description = "Start or resume the local Pi coding agent (pi.dev) in an authorized workspace. Pi runs with the user's own Pi configuration: models, API keys, settings, MCP servers and codemode from ~/.pi, and its read/write/edit/bash tools have full access to this machine. Omit session_id for a new session; CloudMCP assigns the session ID and returns it immediately. To continue, pass a registered session_id from execution_list/get with a new request_id once the previous run has stopped. One active Pi execution per directory/session. Follow with execution_wait; the summary holds Pi's final answer. Verify the diff and checks yourself before acceptance, then record it with execution_review. Reuse request_id for retries of the same operation. Set delegation to implement for delegated work or review for a review; a reviewer must not edit files."
     )]
-    async fn pi_exec(&self, Parameters(p): Parameters<executions::PiArgs>) -> CallToolResult {
+    async fn pi_exec(&self, Parameters(mut p): Parameters<executions::PiArgs>) -> CallToolResult {
         let workspace = p.workspace.clone();
+        if let Some(denied) = self.deny("pi.exec", &mut p.workspace, Level::Execute) {
+            return denied;
+        }
         self.result(
             "pi.exec",
             &workspace,
-            executions::pi(self.store.clone(), p).await,
+            self.launched(executions::pi(self.store.clone(), p, self.access.share_id()).await),
         )
     }
     #[tool(
@@ -308,19 +421,29 @@ impl Gateway {
     #[tool(
         description = "List persistent executions for an authorized directory NAME, newest first, with pagination. Start here when switching remote agents: find run_id, session_id, execution status, acceptance criteria and verification. A remote-agent quota failure does not imply local Codex stopped. Running executions should be observed; completed executions should be checked before resuming. Unknown means the local runner needs inspection, not a confirmed quota failure."
     )]
-    fn execution_list(&self, Parameters(p): Parameters<executions::ListArgs>) -> CallToolResult {
+    fn execution_list(
+        &self,
+        Parameters(mut p): Parameters<executions::ListArgs>,
+    ) -> CallToolResult {
         let workspace = p.workspace.clone();
+        if let Some(denied) = self.deny("execution.list", &mut p.workspace, Level::Read) {
+            return denied;
+        }
+        let share = self.access.share_id();
         self.result(
             "execution.list",
             &workspace,
-            executions::list(&self.store, p),
+            executions::list(&self.store, p, share.as_deref()),
         )
     }
     #[tool(
         description = "Read one execution's current status, explicit Codex session_id, original request, acceptance criteria, verification, final summary and bounded output tails. The original prompt and logs can be read in pages through execution_output. Never infer business completion from a zero exit code alone."
     )]
-    fn execution_get(&self, Parameters(p): Parameters<executions::RunArgs>) -> CallToolResult {
+    fn execution_get(&self, Parameters(mut p): Parameters<executions::RunArgs>) -> CallToolResult {
         let id = p.run_id.clone();
+        if let Some(denied) = self.deny_run("execution.get", &mut p.workspace, &id, Level::Read) {
+            return denied;
+        }
         self.result("execution.get", &id, executions::get(&self.store, p))
     }
     #[tool(
@@ -328,9 +451,13 @@ impl Gateway {
     )]
     fn execution_output(
         &self,
-        Parameters(p): Parameters<executions::OutputArgs>,
+        Parameters(mut p): Parameters<executions::OutputArgs>,
     ) -> CallToolResult {
         let id = p.run_id.clone();
+        if let Some(denied) = self.deny_run("execution.output", &mut p.workspace, &id, Level::Read)
+        {
+            return denied;
+        }
         self.result("execution.output", &id, executions::output(&self.store, p))
     }
     #[tool(
@@ -338,20 +465,33 @@ impl Gateway {
     )]
     async fn execution_wait(
         &self,
-        Parameters(p): Parameters<executions::WaitArgs>,
+        Parameters(mut p): Parameters<executions::WaitArgs>,
     ) -> CallToolResult {
         let id = p.run_id.clone();
-        self.result(
-            "execution.wait",
-            &id,
-            executions::wait(self.store.clone(), p).await,
-        )
+        if let Some(denied) = self.deny_run("execution.wait", &mut p.workspace, &id, Level::Read) {
+            return denied;
+        }
+        let mut workspace = p.workspace.clone();
+        let result = executions::wait(self.store.clone(), p).await;
+        // The wait can last most of a minute; a share revoked meanwhile gets no result.
+        if let Some(denied) = self.deny("execution.wait", &mut workspace, Level::Read) {
+            return denied;
+        }
+        self.result("execution.wait", &id, result)
     }
     #[tool(
         description = "Request cancellation of a recorded local execution. The local worker stops its process group and persists the outcome. File changes are retained. Unknown executions still require inspection before they can be resumed or marked verified."
     )]
-    fn execution_cancel(&self, Parameters(p): Parameters<executions::RunArgs>) -> CallToolResult {
+    fn execution_cancel(
+        &self,
+        Parameters(mut p): Parameters<executions::RunArgs>,
+    ) -> CallToolResult {
         let id = p.run_id.clone();
+        if let Some(denied) =
+            self.deny_run("execution.cancel", &mut p.workspace, &id, Level::Execute)
+        {
+            return denied;
+        }
         self.result("execution.cancel", &id, executions::cancel(&self.store, p))
     }
     #[tool(
@@ -359,21 +499,29 @@ impl Gateway {
     )]
     fn execution_review(
         &self,
-        Parameters(p): Parameters<executions::ReviewArgs>,
+        Parameters(mut p): Parameters<executions::ReviewArgs>,
     ) -> CallToolResult {
         let id = p.run_id.clone();
+        if let Some(denied) =
+            self.deny_run("execution.review", &mut p.workspace, &id, Level::Execute)
+        {
+            return denied;
+        }
         self.result("execution.review", &id, executions::review(&self.store, p))
     }
     #[tool(
         description = "List locally authorized directories. Use the unique directory name as workspace for file, command and execution tools; legacy scope_id/UUID inputs remain accepted for file tools. Public paths use ~/ instead of the local username. Only the local desktop app can change grants or directory names. When taking over from another agent, call execution_list with the chosen directory name."
     )]
     fn workspace_list(&self) -> CallToolResult {
-        self.result("workspace.list","",self.store.scopes().map(|s|json!({"workspaces":s,"permissions":["read","write","create","rename","delete","execute"]})))
+        self.result("workspace.list", "", self.access.workspaces(&self.store))
     }
     #[tool(
         description = "List a directory using its authorized workspace name and a relative path. Bounded to 100 entries. offset is a directory pagination offset."
     )]
-    fn fs_list(&self, Parameters(p): Parameters<FileArgs>) -> CallToolResult {
+    fn fs_list(&self, Parameters(mut p): Parameters<FileArgs>) -> CallToolResult {
+        if let Some(denied) = self.deny("fs.list", &mut p.workspace, Level::Read) {
+            return denied;
+        }
         self.result(
             "fs.list",
             &p.path,
@@ -388,7 +536,10 @@ impl Gateway {
     #[tool(
         description = "Read UTF-8 text from an authorized directory, at most 32 KiB per call. Line mode: set line (1-based) and optional limit (default 400, max 2000) to get lines prefixed with right-aligned line numbers and a tab, plus start_line, end_line, next_line and total_lines when the file is at most 8 MiB. A line over 2000 characters is cut and marked; truncated only says whether next_line has more. line_ending is crlf when a returned line ends with CRLF. Line mode rejects invalid UTF-8. Line numbers are only for locating text; never include them in fs_edit old_string. Byte mode: omit line and use offset/max_bytes for byte pagination with next_offset. offset and line cannot be combined."
     )]
-    async fn fs_read(&self, Parameters(p): Parameters<ReadArgs>) -> CallToolResult {
+    async fn fs_read(&self, Parameters(mut p): Parameters<ReadArgs>) -> CallToolResult {
+        if let Some(denied) = self.deny("fs.read", &mut p.workspace, Level::Read) {
+            return denied;
+        }
         let result = match (p.line, p.offset) {
             (Some(_), Some(_)) => {
                 Err("offset 与 line 只能二选一：offset 用于字节模式，line 用于行模式".to_owned())
@@ -416,10 +567,13 @@ impl Gateway {
     #[tool(
         description = "Read a PNG/JPEG/WebP image inside an authorized workspace as MCP image content, at most 2 MiB. Uses workspace name and a relative file path; offset/max_bytes are ignored for images."
     )]
-    fn fs_image(&self, Parameters(p): Parameters<FileArgs>) -> CallToolResult {
+    fn fs_image(&self, Parameters(mut p): Parameters<FileArgs>) -> CallToolResult {
+        if let Some(denied) = self.deny("fs.image", &mut p.workspace, Level::Read) {
+            return denied;
+        }
         match files::image(&self.store, &p.workspace, &p.path) {
             Ok(v) => {
-                self.store.audit("fs.image", &p.path, true);
+                let _ = self.result("fs.image", &p.path, Ok(Value::Null));
                 CallToolResult::success(vec![Content::image(
                     v["data"].as_str().unwrap_or_default(),
                     v["mime_type"].as_str().unwrap_or("image/png"),
@@ -431,7 +585,10 @@ impl Gateway {
     #[tool(
         description = "Atomically create or replace a text file inside an authorized directory; at most 1 MiB. Parent directories must already exist."
     )]
-    fn fs_write(&self, Parameters(p): Parameters<WriteArgs>) -> CallToolResult {
+    fn fs_write(&self, Parameters(mut p): Parameters<WriteArgs>) -> CallToolResult {
+        if let Some(denied) = self.deny("fs.write", &mut p.workspace, Level::Write) {
+            return denied;
+        }
         self.result(
             "fs.write",
             &p.path,
@@ -441,7 +598,10 @@ impl Gateway {
     #[tool(
         description = "Precisely replace literal text in an existing UTF-8 file using an authorized workspace and a relative path. By default old_string must match exactly once. Set replace_all=true to replace every match. The file must be at most 1 MiB before and after editing. Prefer fs_edit over fs_write for changes to existing files."
     )]
-    fn fs_edit(&self, Parameters(p): Parameters<EditArgs>) -> CallToolResult {
+    fn fs_edit(&self, Parameters(mut p): Parameters<EditArgs>) -> CallToolResult {
+        if let Some(denied) = self.deny("fs.edit", &mut p.workspace, Level::Write) {
+            return denied;
+        }
         self.result(
             "fs.edit",
             &p.path,
@@ -458,7 +618,10 @@ impl Gateway {
     #[tool(
         description = "Create a directory (mkdir), rename a file/directory (rename), or delete it (remove). Relative paths only. recursive is explicit and defaults to false."
     )]
-    fn fs_mutate(&self, Parameters(p): Parameters<MutateArgs>) -> CallToolResult {
+    fn fs_mutate(&self, Parameters(mut p): Parameters<MutateArgs>) -> CallToolResult {
+        if let Some(denied) = self.deny("fs.mutate", &mut p.workspace, Level::Write) {
+            return denied;
+        }
         self.result(
             "fs.mutate",
             &p.path,
@@ -475,7 +638,10 @@ impl Gateway {
     #[tool(
         description = "Literal text search within a workspace. At most 80 matches and 3000 files; skips dependency/build directories, symlinks and large/binary files. Use specific subdirectories for large projects."
     )]
-    async fn fs_search(&self, Parameters(p): Parameters<SearchArgs>) -> CallToolResult {
+    async fn fs_search(&self, Parameters(mut p): Parameters<SearchArgs>) -> CallToolResult {
+        if let Some(denied) = self.deny("fs.search", &mut p.workspace, Level::Read) {
+            return denied;
+        }
         let store = self.store.clone();
         let target = p.path.clone();
         let result = tokio::task::spawn_blocking(move || {
@@ -787,6 +953,142 @@ mod tests {
             .instructions
             .unwrap()
             .contains("forwarded through CloudMCP: fs"));
+    }
+
+    #[tokio::test]
+    async fn a_share_reaches_only_its_workspaces_at_their_level() {
+        use crate::shares::{self, Grant, ShareInput};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for d in ["open", "readonly", "hidden"] {
+            fs::create_dir(root.join(d)).unwrap();
+            fs::write(root.join(d).join("f.txt"), "x").unwrap();
+        }
+        let store = Store::open(root.join("data")).unwrap();
+        let open = store.add_scope(&root.join("open"), Some("open")).unwrap();
+        let readonly = store
+            .add_scope(&root.join("readonly"), Some("readonly"))
+            .unwrap();
+        store
+            .add_scope(&root.join("hidden"), Some("hidden"))
+            .unwrap();
+        crate::proxy::save(
+            &store,
+            crate::proxy::ProxyServer {
+                name: "fs".into(),
+                enabled: true,
+                transport: "stdio".into(),
+                command: "npx".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let mut settings = store.config();
+        settings.codex_enabled = true;
+        settings.codex_path = "codex".into();
+        store.save_settings(settings).unwrap();
+        let grants = |execute: bool| {
+            vec![
+                Grant {
+                    scope_id: open.id.clone(),
+                    level: if execute {
+                        Level::Execute
+                    } else {
+                        Level::Write
+                    },
+                },
+                Grant {
+                    scope_id: readonly.id.clone(),
+                    level: Level::Read,
+                },
+            ]
+        };
+        let id = shares::save(
+            &store,
+            ShareInput {
+                id: None,
+                name: "guest".into(),
+                enabled: true,
+                expires_at: None,
+                grants: grants(false),
+            },
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let gateway = || {
+            Gateway::with_access(
+                store.clone(),
+                Access::Share(shares::get(&store, &id).unwrap()),
+            )
+        };
+
+        let g = gateway();
+        for name in OWNER_ONLY_TOOLS.iter().chain(EXECUTE_TOOLS.iter()) {
+            assert!(!g.tool_router.has_route(name), "{name} must be hidden");
+        }
+        assert!(g
+            .get_info()
+            .instructions
+            .unwrap()
+            .contains("share \"guest\""));
+        let listed = g.workspace_list().structured_content.unwrap();
+        let names: Vec<_> = listed["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["open", "readonly"]);
+
+        let read =
+            |ws: &str| serde_json::from_value(json!({"workspace": ws, "path": "f.txt"})).unwrap();
+        assert_eq!(
+            g.fs_read(Parameters(read("readonly"))).await.is_error,
+            Some(false)
+        );
+        assert_eq!(
+            g.fs_read(Parameters(read("hidden"))).await.is_error,
+            Some(true)
+        );
+        let write = |ws: &str| {
+            serde_json::from_value(json!({"workspace": ws, "path": "f.txt", "content": "y"}))
+                .unwrap()
+        };
+        let denied = g.fs_write(Parameters(write("readonly")));
+        assert_eq!(denied.is_error, Some(true));
+        assert!(denied.content[0].as_text().unwrap().text.contains("只读"));
+        assert_eq!(
+            fs::read_to_string(root.join("readonly/f.txt")).unwrap(),
+            "x"
+        );
+        assert_eq!(g.fs_write(Parameters(write("open"))).is_error, Some(false));
+        assert_eq!(fs::read_to_string(root.join("open/f.txt")).unwrap(), "y");
+        let audits = store.audits().unwrap();
+        assert!(audits[0].target.starts_with("[分享 guest]"));
+
+        // Execute access offers command and Codex tools, but only for that workspace.
+        shares::save(
+            &store,
+            ShareInput {
+                id: Some(id.clone()),
+                name: "guest".into(),
+                enabled: true,
+                expires_at: None,
+                grants: grants(true),
+            },
+        )
+        .unwrap();
+        let g = gateway();
+        assert!(g.tool_router.has_route("command_exec") && !g.tool_router.has_route("codex_exec"));
+        assert!(!g.tool_router.has_route("codex_portal"));
+        let cmd =
+            serde_json::from_value(json!({"workspace": "readonly", "command": "true"})).unwrap();
+        assert_eq!(g.command_exec(Parameters(cmd)).await.is_error, Some(true));
+        let list = serde_json::from_value(json!({"workspace": "hidden"})).unwrap();
+        assert_eq!(g.execution_list(Parameters(list)).is_error, Some(true));
     }
 
     #[test]

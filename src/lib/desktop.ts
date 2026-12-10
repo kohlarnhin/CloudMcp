@@ -29,6 +29,7 @@ export const initialSnapshot: Snapshot = {
     pi_path: 'pi',
   },
   scopes: [],
+  shares: [],
   audit: [],
   executions: [],
   server_running: false,

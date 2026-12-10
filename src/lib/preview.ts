@@ -1,4 +1,4 @@
-import type { Audit, Dependency, Execution, PortalStatus, ProxyServer, Scope, Snapshot } from '../types';
+import type { Audit, Dependency, Execution, PortalStatus, ProxyServer, Scope, Share, Snapshot } from '../types';
 
 const publicUrl = 'https://preview.cloudmcp.invalid';
 const scopes: Scope[] = [
@@ -55,6 +55,13 @@ function execution(
 }
 
 const [app, docs, design] = scopes;
+const shares: Share[] = [
+  { id: 'share-wang', name: '小王的电脑', enabled: true, expires_at: null, expired: false, created_at: 'Mon 2026-12-07 10:00 AM CST (UTC+08:00)',
+    grants: [{ scope_id: app.id, level: 'write' }, { scope_id: docs.id, level: 'read' }] },
+  { id: 'share-ci', name: '构建机', enabled: true, expires_at: '2026-12-17T02:00:00Z', expired: false, created_at: 'Tue 2026-12-08 9:00 AM CST (UTC+08:00)',
+    grants: [{ scope_id: design.id, level: 'execute' }] },
+  { id: 'share-old', name: '临时协作', enabled: false, expires_at: null, expired: false, created_at: 'Tue 2026-12-01 9:00 AM CST (UTC+08:00)', grants: [] },
+];
 const runs = [
   execution(8, app, 'succeeded', '2026-11-18T14:37:00+08:00', {
     kind: 'codex',
@@ -143,6 +150,7 @@ const snapshot: Snapshot = {
     pi_path: 'pi',
   },
   scopes,
+  shares,
   audit,
   executions: runs.map(({ command, prompt, stdout, stderr, ...run }) => run),
   server_running: true,
@@ -206,6 +214,20 @@ export function previewNative(command: string, args?: Record<string, unknown>) {
   switch (command) {
     case 'snapshot':
       return { ...snapshot, settings: { ...snapshot.settings }, cloudflare: { ...snapshot.cloudflare } };
+    case 'share_save': {
+      const { id, ...input } = args?.share as Share & { id?: string };
+      const existing = id ? shares.find(share => share.id === id) : undefined;
+      const saved = { ...existing, ...input, id: existing?.id ?? 'share-' + Date.now(), created_at: existing?.created_at ?? new Date().toISOString(), expired: false } as Share;
+      if (existing) Object.assign(existing, saved);
+      else shares.push(saved);
+      return saved;
+    }
+    case 'share_remove':
+      shares.splice(shares.findIndex(share => share.id === args?.id), 1);
+      return null;
+    case 'share_token':
+    case 'share_rotate':
+      return 'preview-share-token';
     case 'save_settings':
       Object.assign(snapshot.settings, args?.settings);
       return null;

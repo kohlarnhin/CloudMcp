@@ -506,6 +506,7 @@ impl Store {
             .execute("DELETE FROM scopes WHERE id=?", [&s.id])
             .map_err(err)?;
         self.roots.lock().unwrap().remove(&s.id);
+        crate::shares::forget_scope(self, &s.id)?;
         self.audit("scope.remove", &s.path, true);
         Ok(())
     }
@@ -579,7 +580,7 @@ fn disk_scope() -> Scope {
         created_at: String::new(),
     }
 }
-fn new_token() -> String {
+pub fn new_token() -> String {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()

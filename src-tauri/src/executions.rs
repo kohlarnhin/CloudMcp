@@ -141,6 +141,15 @@ pub struct Record {
     pub verification_note: String,
     #[serde(default)]
     pub evidence_paths: Vec<String>,
+    /// The share that started this execution; None for the owner token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
+    /// For a share's command: the directories its sandbox may write, recorded when it starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub share_roots: Vec<String>,
+    /// The share's name when the execution started, for the audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_name: Option<String>,
 }
 fn unverified() -> String {
     "unverified".into()
@@ -295,15 +304,17 @@ fn records(
     store: &Store,
     scope: Option<&str>,
     kind: Option<Kind>,
+    share: Option<&str>,
     offset: usize,
     limit: usize,
 ) -> AppResult<Vec<Record>> {
     let db = store.db.lock().unwrap();
-    let mut q = db.prepare("SELECT payload FROM execution_records WHERE (?1 IS NULL OR scope_id=?1) AND (?2 IS NULL OR kind=?2) ORDER BY created_at DESC,run_id DESC LIMIT ?3 OFFSET ?4").map_err(err)?;
+    let mut q = db.prepare("SELECT payload FROM execution_records WHERE (?1 IS NULL OR scope_id=?1) AND (?2 IS NULL OR kind=?2) AND (?5 IS NULL OR json_extract(payload,'$.share_id')=?5) ORDER BY created_at DESC,run_id DESC LIMIT ?3 OFFSET ?4").map_err(err)?;
     let rows = q
-        .query_map(params![scope, kind.map(Kind::key), limit, offset], |r| {
-            r.get::<_, String>(0)
-        })
+        .query_map(
+            params![scope, kind.map(Kind::key), limit, offset, share],
+            |r| r.get::<_, String>(0),
+        )
         .map_err(err)?;
     rows.map(|r| serde_json::from_str(&r.map_err(err)?).map_err(err))
         .collect()
@@ -381,14 +392,15 @@ pub fn view(store: &Store, scope: &Scope, r: &Record, detail: bool) -> Value {
     }
     result
 }
-pub fn list(store: &Store, p: ListArgs) -> AppResult<Value> {
+/// Lists a workspace's executions; a share sees only the ones it started.
+pub fn list(store: &Store, p: ListArgs, share: Option<&str>) -> AppResult<Value> {
     let scope = store.scope(&p.workspace)?;
     let limit = p.limit.unwrap_or(20).clamp(1, 50);
     let offset = p.offset.unwrap_or(0);
     if offset > 100000 {
         return Err("分页超出上限".into());
     }
-    let mut rows = records(store, Some(&scope.id), p.kind, offset, limit + 1)?;
+    let mut rows = records(store, Some(&scope.id), p.kind, share, offset, limit + 1)?;
     let more = rows.len() > limit;
     rows.truncate(limit);
     let entries: Vec<_> = rows
@@ -401,7 +413,7 @@ pub fn list(store: &Store, p: ListArgs) -> AppResult<Value> {
 }
 pub fn recent(store: &Store) -> AppResult<Vec<Value>> {
     let scopes = store.all_scopes()?;
-    records(store, None, None, 0, 50)?
+    records(store, None, None, None, 0, 50)?
         .into_iter()
         .filter_map(|r| {
             let scope = scopes.iter().find(|s| s.id == r.scope_id)?;
@@ -447,7 +459,7 @@ pub async fn wait(store: Arc<Store>, p: WaitArgs) -> AppResult<Value> {
         return Ok(result);
     }
 }
-pub async fn command(store: Arc<Store>, p: CommandArgs) -> AppResult<Value> {
+pub async fn command(store: Arc<Store>, p: CommandArgs, share: Option<String>) -> AppResult<Value> {
     if !crate::shell::SUPPORTED {
         return Err("直接命令执行当前仅支持 macOS 与 Linux".into());
     }
@@ -468,10 +480,11 @@ pub async fn command(store: Arc<Store>, p: CommandArgs) -> AppResult<Value> {
             delegation: None,
         },
         p.wait_seconds.unwrap_or(1),
+        share,
     )
     .await
 }
-pub async fn codex(store: Arc<Store>, p: CodexArgs) -> AppResult<Value> {
+pub async fn codex(store: Arc<Store>, p: CodexArgs, share: Option<String>) -> AppResult<Value> {
     if !store.config().codex_enabled {
         return Err(
             "本机未启用 Codex；请直接使用 fs_* 与 command_exec，或在 CloudMCP 设置中勾选 Codex"
@@ -501,6 +514,7 @@ pub async fn codex(store: Arc<Store>, p: CodexArgs) -> AppResult<Value> {
             delegation: p.delegation,
         },
         p.wait_seconds.unwrap_or(1),
+        share,
     )
     .await
 }
@@ -512,7 +526,7 @@ fn valid_pi_session(id: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
-pub async fn pi(store: Arc<Store>, p: PiArgs) -> AppResult<Value> {
+pub async fn pi(store: Arc<Store>, p: PiArgs, share: Option<String>) -> AppResult<Value> {
     if !store.config().pi_enabled {
         return Err("本机未启用 Pi；请在 CloudMCP 设置中勾选 Pi".into());
     }
@@ -539,6 +553,7 @@ pub async fn pi(store: Arc<Store>, p: PiArgs) -> AppResult<Value> {
             delegation: p.delegation,
         },
         p.wait_seconds.unwrap_or(1),
+        share,
     )
     .await
 }
@@ -548,6 +563,7 @@ async fn launch(
     request_id: String,
     spec: Specification,
     wait: u64,
+    share: Option<String>,
 ) -> AppResult<Value> {
     if request_id.trim().is_empty()
         || request_id.len() > 160
@@ -571,6 +587,10 @@ async fn launch(
     if !(1..=86400).contains(&timeout) {
         return Err("执行时限应为 1–86400 秒".into());
     }
+    let share_name = share
+        .as_deref()
+        .and_then(|id| crate::shares::get(&store, id).ok())
+        .map(|s| s.name);
     let timestamp = now();
     let spec_kind = spec.kind;
     let mut record = Record {
@@ -614,6 +634,9 @@ async fn launch(
         verification: "unverified".into(),
         verification_note: String::new(),
         evidence_paths: Vec::new(),
+        share_id: share,
+        share_roots: Vec::new(),
+        share_name,
     };
     let (record, is_new) = {
         let mut db = store.db.lock().unwrap();
@@ -630,6 +653,11 @@ async fn launch(
             .map_err(err)?;
         if let Some(raw) = existing {
             let existing: Record = serde_json::from_str(&raw).map_err(err)?;
+            if existing.share_id != record.share_id {
+                return Err(
+                    "此 request_id 已被另一个连接在这个目录里使用，请换一个新的 request_id".into(),
+                );
+            }
             if existing.spec != record.spec {
                 return Err(
                     "此 request_id 已用于不同内容，请复用原内容或使用新的 request_id".into(),
@@ -646,6 +674,11 @@ async fn launch(
                             "该会话不属于此目录的已登记 Codex 执行，请先查询 execution_list",
                         )?)
                         .map_err(err)?;
+                    if previous.share_id != record.share_id {
+                        return Err(
+                            "该会话不属于此连接启动的 Codex 执行，请先查询 execution_list".into(),
+                        );
+                    }
                     record.delegation = record.delegation.or(previous.delegation);
                     previous.codex_home
                 } else {
@@ -663,9 +696,12 @@ async fn launch(
             }
             if record.spec.kind == Kind::Pi {
                 if let Some(session) = &record.session_id {
-                    let known: Option<String> = tx.query_row("SELECT run_id FROM execution_records WHERE scope_id=? AND session_id=? AND kind='pi' LIMIT 1",
+                    let known: Option<String> = tx.query_row("SELECT payload FROM execution_records WHERE scope_id=? AND session_id=? AND kind='pi' ORDER BY created_at DESC LIMIT 1",
                         params![scope.id, session], |r| r.get(0)).optional().map_err(err)?;
-                    if known.is_none() {
+                    let known = known
+                        .map(|raw| serde_json::from_str::<Record>(&raw).map_err(err))
+                        .transpose()?;
+                    if known.is_none_or(|previous| previous.share_id != record.share_id) {
                         return Err(
                             "该会话不属于此目录的已登记 Pi 执行，请先查询 execution_list".into(),
                         );
@@ -694,7 +730,8 @@ async fn launch(
                 Ok(())
             })?;
         }
-        store.audit("execution.start", &scope.name, true);
+        let target = audit_target(&store, &record, &scope.name);
+        store.audit("execution.start", &target, true);
     }
     let deadline = Instant::now() + Duration::from_secs(wait.min(10));
     loop {
@@ -825,6 +862,67 @@ pub fn cancel_scope(store: &Store, scope: Option<&str>, reason: &str) -> AppResu
     }
     Ok(())
 }
+/// Requests that one execution stop.
+pub fn stop_run(store: &Store, run_id: &str, reason: &str) -> AppResult<()> {
+    let record = change(store, run_id, |r| {
+        if r.status.active() {
+            r.cancel_reason = Some(reason.into());
+        }
+        Ok(())
+    })?;
+    stop_orphan(&record);
+    Ok(())
+}
+/// The audit target for an execution: its workspace, with the share that started it.
+pub fn audit_target(_store: &Store, record: &Record, workspace: &str) -> String {
+    match &record.share_id {
+        Some(id) => format!(
+            "[分享 {}] {workspace} {}",
+            record.share_name.as_deref().unwrap_or(id),
+            record.run_id
+        ),
+        None => workspace.to_owned(),
+    }
+}
+/// Stops the active executions a share started, in the given workspaces or all of them.
+pub fn cancel_share(
+    store: &Store,
+    share: &str,
+    scopes: Option<&[String]>,
+    reason: &str,
+) -> AppResult<()> {
+    let ids: Vec<(String, String)> = {
+        let db = store.db.lock().unwrap();
+        let mut q = db.prepare("SELECT run_id,scope_id FROM execution_records WHERE json_extract(payload,'$.share_id')=?1 AND status IN ('starting','running','unknown')").map_err(err)?;
+        let rows = q
+            .query_map([share], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(err)?;
+        rows.collect::<Result<_, _>>().map_err(err)?
+    };
+    for (id, scope) in ids {
+        if scopes.is_some_and(|s| !s.contains(&scope)) {
+            continue;
+        }
+        let record = change(store, &id, |r| {
+            if r.status.active() {
+                r.cancel_reason = Some(reason.into());
+            }
+            Ok(())
+        })?;
+        stop_orphan(&record);
+    }
+    Ok(())
+}
+/// Whether a share may see a recorded execution: the owner sees all, a share its own.
+pub fn owned_by(store: &Store, run_id: &str, share: Option<&str>) -> AppResult<()> {
+    let Some(share) = share else {
+        return Ok(());
+    };
+    match load(store, run_id) {
+        Ok(r) if r.share_id.as_deref() == Some(share) => Ok(()),
+        _ => Err("找不到执行记录".into()),
+    }
+}
 pub fn review(store: &Store, p: ReviewArgs) -> AppResult<Value> {
     let (scope, record) = authorized(store, &p.workspace, &p.run_id)?;
     if !matches!(
@@ -928,6 +1026,9 @@ mod tests {
             verification: "unverified".into(),
             verification_note: String::new(),
             evidence_paths: Vec::new(),
+            share_id: None,
+            share_roots: Vec::new(),
+            share_name: None,
         };
         let mut payload = serde_json::to_value(&record).unwrap();
         for field in ["verification", "verification_note", "evidence_paths"] {
@@ -948,9 +1049,30 @@ mod tests {
                 offset: None,
                 limit: None,
             },
+            None,
         )
         .unwrap();
         assert_eq!(listed["executions"].as_array().unwrap().len(), 1);
+        // A share sees only the executions it started.
+        let none = |share| {
+            list(
+                &store,
+                ListArgs {
+                    workspace: "project".into(),
+                    kind: None,
+                    offset: None,
+                    limit: None,
+                },
+                Some(share),
+            )
+            .unwrap()["executions"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(none("someone"), 0);
+        assert!(owned_by(&store, &record.run_id, Some("someone")).is_err());
+        assert!(owned_by(&store, &record.run_id, None).is_ok());
     }
     fn insert_record(store: &Store, status: Status) -> String {
         let timestamp = now();
@@ -999,6 +1121,9 @@ mod tests {
             verification: "unverified".into(),
             verification_note: String::new(),
             evidence_paths: Vec::new(),
+            share_id: None,
+            share_roots: Vec::new(),
+            share_name: None,
         };
         store.db.lock().unwrap().execute(
             "INSERT INTO execution_records (run_id,scope_id,request_id,kind,status,session_id,created_at,payload) VALUES (?,?,?,?,?,?,?,?)",

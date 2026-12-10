@@ -23,6 +23,7 @@ mod prompts;
 mod proxy;
 mod rt;
 mod server;
+mod shares;
 mod shell;
 mod skills;
 mod store;
@@ -122,6 +123,10 @@ pub fn run() {
             commands::skill_scan,
             commands::skill_parse,
             commands::skill_import,
+            commands::share_save,
+            commands::share_remove,
+            commands::share_token,
+            commands::share_rotate,
             nodes::node_list,
             nodes::node_save,
             nodes::node_remove,

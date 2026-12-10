@@ -3,7 +3,7 @@
 //! directory; the Mac app reaches a remote node by running `cloudmcp rpc` over SSH, so SSH is the
 //! only authentication and the management surface never leaves the machine.
 use crate::{
-    cloudflare, executions, portal, privacy, prompts, proxy, server, skills,
+    cloudflare, executions, portal, privacy, prompts, proxy, server, shares, skills,
     store::{err, AppResult, Settings, Store},
     tunnel,
 };
@@ -25,6 +25,7 @@ pub fn snapshot(store: &Store) -> AppResult<Value> {
     Ok(json!({
         "settings": settings,
         "scopes": privacy::value(json!(scopes)),
+        "shares": shares::list(store)?.iter().map(shares::Share::public).collect::<Vec<_>>(),
         "executions": privacy::value(json!(executions)),
         "audit": privacy::value(json!(audit)),
         "server_running": live.server.is_some(),
@@ -218,6 +219,10 @@ pub async fn call(store: &Arc<Store>, cmd: &str, args: Value) -> AppResult<Value
         "skill_scan" => ok(skills::scan(Path::new(&arg::<String>(a, &["path"])?))),
         "skill_parse" => Ok(skills::parse_pasted(&arg::<String>(a, &["text"])?)),
         "skill_import" => ok(skills::import(store, arg(a, &["paths"])?)?),
+        "share_save" => shares::save(store, arg(a, &["share"])?),
+        "share_remove" => ok(shares::remove(store, &arg::<String>(a, &["id"])?)?),
+        "share_token" => ok(shares::token(store, &arg::<String>(a, &["id"])?)?),
+        "share_rotate" => ok(shares::rotate(store, &arg::<String>(a, &["id"])?)?),
         "browse_dirs" => browse(arg::<Option<String>>(a, &["path"])?.as_deref()),
         "version" => Ok(json!(env!("CARGO_PKG_VERSION"))),
         _ => Err(format!("未知的管理命令：{cmd}")),

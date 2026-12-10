@@ -5,6 +5,24 @@ export interface Scope {
   created_at: string;
 }
 
+export type ShareLevel = 'read' | 'write' | 'execute';
+
+export interface ShareGrant {
+  scope_id: string;
+  level: ShareLevel;
+}
+
+/** Another token for the same endpoint that sees only its granted directories. */
+export interface Share {
+  id: string;
+  name: string;
+  enabled: boolean;
+  expires_at: string | null;
+  expired: boolean;
+  created_at: string;
+  grants: ShareGrant[];
+}
+
 export interface Settings {
   port: number;
   cloudflared_path: string;
@@ -68,6 +86,7 @@ export interface Audit {
 export interface Snapshot {
   settings: Settings;
   scopes: Scope[];
+  shares: Share[];
   audit: Audit[];
   executions: Execution[];
   server_running: boolean;

@@ -1,5 +1,5 @@
 use crate::{
-    cloudflare, executions, portal, privacy, prompts, proxy, server, skills,
+    cloudflare, executions, portal, privacy, prompts, proxy, server, shares, skills,
     store::{AppResult, Settings, Store},
     tunnel,
 };
@@ -16,7 +16,7 @@ pub fn snapshot(state: State<'_, Arc<Store>>) -> AppResult<Value> {
     let live = state.live.lock().unwrap();
     // Configuration executable paths stay local; public workspace paths are normalized.
     Ok(
-        json!({"settings":settings,"scopes":privacy::value(json!(scopes)),"executions":privacy::value(json!(executions)),"audit":privacy::value(json!(audit)),"server_running":live.server.is_some(),"tunnel_running":live.tunnel.is_some(),"public_url":live.tunnel_url,"tunnel_error":live.tunnel_error.as_ref().map(|e|privacy::text(e)),"data_dir":privacy::text(&state.dir.to_string_lossy()),"cloudflare":cloudflare::status(&state),"platform":std::env::consts::OS}),
+        json!({"settings":settings,"scopes":privacy::value(json!(scopes)),"shares":shares::list(&state)?.iter().map(shares::Share::public).collect::<Vec<_>>(),"executions":privacy::value(json!(executions)),"audit":privacy::value(json!(audit)),"server_running":live.server.is_some(),"tunnel_running":live.tunnel.is_some(),"public_url":live.tunnel_url,"tunnel_error":live.tunnel_error.as_ref().map(|e|privacy::text(e)),"data_dir":privacy::text(&state.dir.to_string_lossy()),"cloudflare":cloudflare::status(&state),"platform":std::env::consts::OS}),
     )
 }
 #[tauri::command]
@@ -261,4 +261,21 @@ pub fn skill_parse(text: String) -> Value {
 #[tauri::command]
 pub fn skill_import(state: State<'_, Arc<Store>>, paths: Vec<String>) -> AppResult<Vec<String>> {
     skills::import(&state, paths)
+}
+
+#[tauri::command]
+pub fn share_save(state: State<'_, Arc<Store>>, share: shares::ShareInput) -> AppResult<Value> {
+    shares::save(&state, share)
+}
+#[tauri::command]
+pub fn share_remove(state: State<'_, Arc<Store>>, id: String) -> AppResult<()> {
+    shares::remove(&state, &id)
+}
+#[tauri::command]
+pub fn share_token(state: State<'_, Arc<Store>>, id: String) -> AppResult<String> {
+    shares::token(&state, &id)
+}
+#[tauri::command]
+pub fn share_rotate(state: State<'_, Arc<Store>>, id: String) -> AppResult<String> {
+    shares::rotate(&state, &id)
 }

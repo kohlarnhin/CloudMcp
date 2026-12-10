@@ -38,10 +38,13 @@ fn apple_developer_paths() -> Option<(PathBuf, PathBuf)> {
         .then_some((developer, tools))
 }
 
+/// `share` is, for a share's command, the snapshot of directories it may execute in: the sandbox
+/// writes only there, and the worker records the same snapshot to revoke against.
 pub fn command(
     store: &Store,
     workspace: &str,
     command: &str,
+    share: Option<&[crate::store::Scope]>,
 ) -> AppResult<(Command, tempfile::TempDir)> {
     if !SUPPORTED {
         return Err("直接命令执行当前仅支持 macOS 与 Linux".into());
@@ -51,10 +54,13 @@ pub fn command(
     }
     let scope = store.scope(workspace)?;
     files::root(store, &scope.id)?;
+    if share.is_some_and(|roots| !roots.iter().any(|s| s.id == scope.id)) {
+        return Err("此分享没有这个目录的执行权限".into());
+    }
     let temp = tempfile::tempdir().map_err(err)?;
     #[cfg(not(target_os = "macos"))]
     {
-        let cmd = linux_command(store, &scope.path, command, temp.path())?;
+        let cmd = linux_command(store, &scope.path, command, temp.path(), share)?;
         return Ok((cmd, temp));
     }
     #[cfg(target_os = "macos")]
@@ -87,7 +93,10 @@ pub fn command(
              (allow file-read* (subpath \"/private/var/select\"))\n",
             );
         }
-        let scopes = store.scopes()?;
+        let scopes = match share {
+            Some(roots) => roots.to_vec(),
+            None => store.scopes()?,
+        };
         for (index, root) in scopes.iter().enumerate() {
             let path = Path::new(&root.path);
             if path.canonicalize().map_err(err)? != path {
@@ -124,6 +133,23 @@ pub fn command(
         // Every local agent choice gets the developer toolchain: remote callers commit and push with
         // command_exec even when Codex or Pi does the implementation work.
         let toolchain = toolchain_access(&mut cmd, &mut profile);
+        // A share's command must not write the owner's other directories, even ones under a
+        // temp or cache path the toolchain rules allow. Later rules win, so these come last.
+        if share.is_some() {
+            // CloudMCP's own data directory stays out of reach wherever it lives.
+            cmd.args(["-D", &format!("DATA_DIR={}", store.data_dir().display())]);
+            profile.push_str("(deny file-read* file-write* (subpath (param \"DATA_DIR\")))\n");
+            let others = store
+                .stored_scopes()?
+                .into_iter()
+                .filter(|s| !scopes.iter().any(|r| r.id == s.id));
+            for (index, other) in others.enumerate() {
+                cmd.args(["-D", &format!("OTHER_{index}={}", other.path)]);
+                profile.push_str(&format!(
+                    "(deny file-read* file-write* (subpath (param \"OTHER_{index}\")))\n"
+                ));
+            }
+        }
         cmd.args(["-p", &profile, "/bin/sh", "-c", command])
             .env_clear()
             .env("TMPDIR", temp.path())
@@ -144,7 +170,13 @@ pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 /// Linux servers run commands as the service user in the authorized directory, with a cleared
 /// environment like macOS, inside the Landlock sandbox described in `landlock.rs`.
 #[cfg(not(target_os = "macos"))]
-fn linux_command(store: &Store, dir: &str, command: &str, temp: &Path) -> AppResult<Command> {
+fn linux_command(
+    store: &Store,
+    dir: &str,
+    command: &str,
+    temp: &Path,
+    share: Option<&[crate::store::Scope]>,
+) -> AppResult<Command> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let path = [
         ".cargo/bin",
@@ -163,9 +195,12 @@ fn linux_command(store: &Store, dir: &str, command: &str, temp: &Path) -> AppRes
     let mut cmd;
     #[cfg(target_os = "linux")]
     if crate::landlock::disabled() {
+        if share.is_some() {
+            return Err("本机关闭了命令沙箱，分享的命令不能运行".into());
+        }
         cmd = Command::new("/bin/sh");
     } else {
-        let spec = crate::landlock::spec(store, temp)?;
+        let spec = crate::landlock::spec(store, temp, share)?;
         cmd = Command::new(std::env::current_exe().map_err(err)?);
         cmd.arg("--landlock")
             .arg(serde_json::to_string(&spec).map_err(err)?)
@@ -377,7 +412,7 @@ mod tests {
         store.add_scope(&workspace, Some("git-test")).unwrap();
 
         let (mut cmd, _command_temp) =
-            command(&store, "git-test", "/usr/bin/git init --quiet").unwrap();
+            command(&store, "git-test", "/usr/bin/git init --quiet", None).unwrap();
         let output = cmd.output().await.unwrap();
 
         assert!(
@@ -404,7 +439,7 @@ mod tests {
         let store = Store::open(root.join("data")).unwrap();
         store.add_scope(&workspace, Some("tool-test")).unwrap();
 
-        let (cmd, _sandbox_temp) = command(&store, "tool-test", "true").unwrap();
+        let (cmd, _sandbox_temp) = command(&store, "tool-test", "true", None).unwrap();
         let home = dirs::home_dir().unwrap();
         assert_eq!(
             env_of(&cmd, "HOME").unwrap(),
@@ -419,6 +454,7 @@ mod tests {
             &store,
             "tool-test",
             "/usr/bin/git --version && /usr/bin/git config --global --list >/dev/null && /usr/bin/git status --short >/dev/null 2>&1 || /usr/bin/git init --quiet",
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -470,6 +506,7 @@ mod tests {
             &store,
             "keychain-test",
             &format!("printf 'protocol=https\\nhost={host}\\n\\n' | /usr/bin/git credential-osxkeychain get"),
+            None,
         )
         .unwrap();
         let output = cmd.output().await.unwrap();

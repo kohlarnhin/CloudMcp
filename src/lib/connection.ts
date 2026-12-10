@@ -10,11 +10,11 @@ export function publicEndpoint(publicUrl: string | null) {
   return publicUrl ? publicUrl + '/mcp' : null;
 }
 
-export function clientConfig(publicUrl: string | null, token = TOKEN_PLACEHOLDER) {
+export function clientConfig(publicUrl: string | null, token = TOKEN_PLACEHOLDER, name = 'cloudmcp') {
   return JSON.stringify(
     {
       mcpServers: {
-        cloudmcp: {
+        [name]: {
           type: 'http',
           url: publicEndpoint(publicUrl) ?? 'https://<连接隧道后获取地址>/mcp',
           headers: { Authorization: 'Bearer ' + token },

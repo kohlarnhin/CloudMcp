@@ -1,5 +1,6 @@
 use crate::{
     mcp::Gateway,
+    shares::{self, Access},
     store::{err, AppResult, Store},
 };
 use axum::{
@@ -17,6 +18,13 @@ use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
+tokio::task_local! {
+    /// Who sent the request being served: set by `authenticate`, read when the MCP service
+    /// builds the request's gateway. The service runs stateless, so it builds one per request
+    /// inside the request's own task.
+    static ACCESS: Access;
+}
+
 async fn authenticate(State(store): State<Arc<Store>>, req: Request<Body>, next: Next) -> Response {
     if req.headers().contains_key("origin") {
         return (
@@ -31,11 +39,16 @@ async fn authenticate(State(store): State<Arc<Store>>, req: Request<Body>, next:
         .get("authorization")
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
-        .unwrap_or("");
-    if !bool::from(token.as_bytes().ct_eq(expected.as_bytes())) {
+        .unwrap_or("")
+        .to_owned();
+    let access = if bool::from(token.as_bytes().ct_eq(expected.as_bytes())) {
+        Access::Owner
+    } else if let Some(share) = shares::by_token(&store, &token) {
+        Access::Share(share)
+    } else {
         return (StatusCode::UNAUTHORIZED, "Invalid bearer token").into_response();
-    }
-    next.run(req).await
+    };
+    ACCESS.scope(access, next.run(req)).await
 }
 pub async fn start(store: Arc<Store>) -> AppResult<()> {
     if store.live.lock().unwrap().server.is_some() {
@@ -55,7 +68,13 @@ pub async fn start(store: Arc<Store>) -> AppResult<()> {
     // cloudflared sets the origin Host explicitly to loopback; public Host is never trusted.
     let state = store.clone();
     let service = StreamableHttpService::new(
-        move || Ok(Gateway::new(state.clone())),
+        // Fails closed: a request that did not pass `authenticate` gets no gateway.
+        move || {
+            ACCESS
+                .try_with(Access::clone)
+                .map(|access| Gateway::with_access(state.clone(), access))
+                .map_err(|_| std::io::Error::other("request without authentication"))
+        },
         Arc::new(LocalSessionManager::default()),
         config,
     );
@@ -101,4 +120,93 @@ pub fn stop(store: &Store) {
     live.server_id = None;
     drop(live);
     store.audit("server.stop", "", true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shares::{Grant, Level, ShareInput};
+
+    async fn post(port: u16, token: &str, body: &str) -> (u16, String) {
+        let response = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2025-06-18")
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.text().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn each_token_gets_its_own_tools_and_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for d in ["shared", "private"] {
+            std::fs::create_dir(root.join(d)).unwrap();
+        }
+        let store = Store::open(root.join("data")).unwrap();
+        let shared = store
+            .add_scope(&root.join("shared"), Some("shared"))
+            .unwrap();
+        store
+            .add_scope(&root.join("private"), Some("private"))
+            .unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut settings = store.config();
+        settings.port = port;
+        store.save_settings(settings).unwrap();
+        let id = shares::save(
+            &store,
+            ShareInput {
+                id: None,
+                name: "guest".into(),
+                enabled: true,
+                expires_at: None,
+                grants: vec![Grant {
+                    scope_id: shared.id,
+                    level: Level::Read,
+                }],
+            },
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let guest = shares::token(&store, &id).unwrap();
+        let owner = store.token.lock().unwrap().clone();
+        start(store.clone()).await.unwrap();
+
+        let tools = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}"#;
+        let (status, body) = post(port, &owner, tools).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"command_exec\""));
+        let (_, body) = post(port, &owner, call).await;
+        assert!(body.contains(r#""name\":\"private\""#) && body.contains(r#""name\":\"shared\""#));
+
+        let (status, body) = post(port, &guest, tools).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"fs_read\"") && !body.contains("\"command_exec\""));
+        let (_, body) = post(port, &guest, call).await;
+        assert!(
+            body.contains(r#""name\":\"shared\""#) && !body.contains(r#""name\":\"private\""#),
+            "{body}"
+        );
+
+        let (status, _) = post(port, "wrong", tools).await;
+        assert_eq!(status, 401);
+        shares::remove(&store, &id).unwrap();
+        let (status, _) = post(port, &guest, tools).await;
+        assert_eq!(status, 401);
+        stop(&store);
+    }
 }

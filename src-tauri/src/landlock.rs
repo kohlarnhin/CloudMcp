@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 pub struct Spec {
     pub read: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
+    /// A share's command: refuse to run unless the sandbox is fully enforced.
+    #[serde(default)]
+    pub strict: bool,
 }
 
 const SYSTEM_READ: &[&str] = &[
@@ -72,14 +75,18 @@ pub fn disabled() -> bool {
 }
 
 /// The paths a command in this store may read and write.
-pub fn spec(store: &Store, temp: &Path) -> AppResult<Spec> {
+/// `share` limits the workspaces to the ones that share may execute in.
+pub fn spec(store: &Store, temp: &Path, share: Option<&[crate::store::Scope]>) -> AppResult<Spec> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let hidden: Vec<PathBuf> = store
         .hidden_dirs()
         .into_iter()
         .map(|d| d.canonicalize().unwrap_or(d))
         .collect();
-    let mut spec = Spec::default();
+    let mut spec = Spec {
+        strict: share.is_some(),
+        ..Spec::default()
+    };
     let read = SYSTEM_READ
         .iter()
         .map(PathBuf::from)
@@ -89,7 +96,14 @@ pub fn spec(store: &Store, temp: &Path) -> AppResult<Spec> {
         .map(PathBuf::from)
         .chain(HOME_WRITE.iter().map(|r| home.join(r)))
         .chain([temp.canonicalize().map_err(err)?])
-        .chain(store.scopes()?.into_iter().map(|s| PathBuf::from(s.path)));
+        .chain(
+            match share {
+                Some(roots) => roots.to_vec(),
+                None => store.scopes()?,
+            }
+            .into_iter()
+            .map(|s| PathBuf::from(s.path)),
+        );
     for path in read.filter(|p| p.exists()) {
         carve(&path, &hidden, &mut spec.read);
     }
@@ -126,8 +140,11 @@ fn carve(root: &Path, hidden: &[PathBuf], out: &mut Vec<PathBuf>) {
 pub fn exec(spec: &str, argv: &[String]) -> AppResult<()> {
     use std::os::unix::process::CommandExt;
     let program = argv.first().ok_or("缺少要执行的程序")?;
+    let spec: Spec = serde_json::from_str(spec).map_err(err)?;
+    if spec.strict && disabled() {
+        return Err("沙箱已关闭，分享的命令不能运行".into());
+    }
     if !disabled() {
-        let spec: Spec = serde_json::from_str(spec).map_err(err)?;
         restrict(&spec)?;
     }
     Err(format!(
@@ -160,6 +177,9 @@ fn restrict(spec: &Spec) -> AppResult<()> {
         }
     }
     let status = ruleset.restrict_self().map_err(err)?;
+    if spec.strict && status.ruleset != RulesetStatus::FullyEnforced {
+        return Err("此内核的 Landlock 无法完整生效，分享的命令不能运行".into());
+    }
     if status.ruleset == RulesetStatus::NotEnforced {
         eprintln!("cloudmcp: 此内核不支持 Landlock，命令未受沙箱限制");
     }
