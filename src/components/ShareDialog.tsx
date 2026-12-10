@@ -28,6 +28,8 @@ export function ShareDialog({ share, scopes, publicUrl, diskMode, onSaved, onClo
   const [expiry, setExpiry] = useState<ExpiryChoice>(share ? 'keep' : 'never');
   const [grants, setGrants] = useState<Record<string, GrantChoice>>(() =>
     Object.fromEntries(scopes.map(scope => [scope.id, share?.grants.find(g => g.scope_id === scope.id)?.level ?? 'none'])));
+  const [risky, setRisky] = useState<Record<string, boolean>>(() =>
+    Object.fromEntries(scopes.map(scope => [scope.id, !!share?.grants.find(g => g.scope_id === scope.id)?.risky])));
   const [saving, setSaving] = useState(false);
   const [created, setCreated] = useState<Share | null>(null);
   const expiries = share ? expiryChoices : expiryChoices.filter(c => c.value !== 'keep');
@@ -41,7 +43,7 @@ export function ShareDialog({ share, scopes, publicUrl, diskMode, onSaved, onClo
           name: name.trim(),
           enabled,
           expires_at: expiresAt(expiry, share?.expires_at ?? null),
-          grants: Object.entries(grants).filter(([, level]) => level !== 'none').map(([scope_id, level]) => ({ scope_id, level })),
+          grants: Object.entries(grants).filter(([, level]) => level !== 'none').map(([scope_id, level]) => ({ scope_id, level, risky: level === 'write' && risky[scope_id] })),
         },
       });
       await onSaved();
@@ -113,6 +115,11 @@ export function ShareDialog({ share, scopes, publicUrl, diskMode, onSaved, onClo
               </div>
               <SegmentedControl label={`${scope.name} 的权限`} value={grants[scope.id]} disabled={saving}
                 options={grantChoices} onChange={level => setGrants(current => ({ ...current, [scope.id]: level }))} />
+              {grants[scope.id] === 'write' && <label className="share-grant-risky" data-share-risky={scope.id}>
+                <input type="checkbox" checked={risky[scope.id]} disabled={saving}
+                  onChange={event => setRisky(current => ({ ...current, [scope.id]: event.target.checked }))} />
+                <span>允许危险操作：删除文件和目录，修改 .git（其中的钩子会在你使用 Git 时运行）</span>
+              </label>}
             </li>)}
           </ul>
         </section>

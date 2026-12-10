@@ -10,6 +10,8 @@ export type ShareLevel = 'read' | 'write';
 export interface ShareGrant {
   scope_id: string;
   level: ShareLevel;
+  /** With write: also delete, and change .git directories. */
+  risky?: boolean;
 }
 
 /** Another token for the same endpoint that sees only its granted directories. */

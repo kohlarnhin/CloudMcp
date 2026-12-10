@@ -136,7 +136,7 @@ impl Gateway {
             skills.clear();
             // The owner's own prompt and delegation settings stay private to the owner token.
             instructions = format!(
-                "CloudMCP gives this connection, the share \"{}\", access to some directories on another person's machine. Start with workspace_list: use a workspace's NAME as workspace, and each entry lists its permissions (read; or also write, create, rename and delete). Read with fs_read line mode, find code with fs_search, and change existing files with fs_edit. This connection cannot run commands. Calls beyond a workspace's permissions are refused.",
+                "CloudMCP gives this connection, the share \"{}\", access to some directories on another person's machine. Start with workspace_list: use a workspace's NAME as workspace, and each entry lists its permissions (read; write, create and rename; delete and git only where listed). Read with fs_read line mode, find code with fs_search, and change existing files with fs_edit. This connection cannot run commands. Calls beyond a workspace's permissions are refused.",
                 share.name
             );
         }
@@ -148,6 +148,36 @@ impl Gateway {
             access,
             tool_router,
         }
+    }
+    /// Refuses a share's deletion, or change to anything in a Git directory, unless its grant
+    /// for this directory allows risky operations. `workspace` is already checked.
+    fn deny_risky(
+        &self,
+        action: &str,
+        workspace: &str,
+        paths: &[Option<&str>],
+        deleting: bool,
+    ) -> Option<CallToolResult> {
+        let share = self.access.share()?;
+        // Judge by the share as it is now, not as it was when the request began.
+        let allowed = crate::shares::get(&self.store, &share.id)
+            .is_ok_and(|now| now.token == share.token && now.risky(workspace));
+        if allowed {
+            return None;
+        }
+        if deleting {
+            let target = paths.first().copied().flatten().unwrap_or(workspace);
+            return Some(self.result(action, target, Err(crate::shares::DELETE_DENIED.into())));
+        }
+        let base = match self.store.scope(workspace) {
+            Ok(scope) => std::path::PathBuf::from(scope.path),
+            Err(e) => return Some(self.result(action, workspace, Err(e))),
+        };
+        paths
+            .iter()
+            .flatten()
+            .find(|p| crate::shares::touches_git(&base, p))
+            .map(|p| self.result(action, p, Err(crate::shares::GIT_DENIED.into())))
     }
     /// Refuses a call the caller's access does not cover; the owner may do anything.
     /// For a share, also replaces the workspace name with the directory's ID, so the operation
@@ -296,7 +326,7 @@ struct SearchArgs {
     path: String,
     query: String,
 }
-const SHARE_WORKSPACE_LIST: &str = "List the directories this share may use, each with its permissions: read, or also write, create, rename and delete. Use a directory's name as workspace for the file tools. This connection cannot run commands.";
+const SHARE_WORKSPACE_LIST: &str = "List the directories this share may use, each with its permissions: read; write, create and rename; delete and git (changing .git directories) only where listed. Use a directory's name as workspace for the file tools. This connection cannot run commands.";
 const COMMAND_EXEC_DIRECT: &str = "Start a durably recorded shell command in an authorized directory, identified by workspace name. Codex is not the default delegate, so this is the build and delivery tool: the macOS sandbox keeps writes to authorized directories, toolchain caches and temp directories, while HOME is the user's real home with Git/SSH config, Rust (cargo, rustup), Node (pnpm, npm, yarn, bun) and Xcode command line tools available. Execution timeout defaults to the local setting (1 hour), up to 86400 seconds. wait_seconds only controls this response (0–10 seconds); a running process continues independently of HTTP and remote-agent disconnection; use execution_wait for long builds and tests. Reuse request_id on retries. Returns run_id, status and bounded output.";
 
 const DEFAULT_NONE_NOTE: &str = " Default delegation is none: do all of the work yourself with the file and command tools, including fixes for accepted review findings.";
@@ -588,7 +618,10 @@ impl Gateway {
         description = "Atomically create or replace a text file inside an authorized directory; at most 1 MiB. Parent directories must already exist."
     )]
     fn fs_write(&self, Parameters(mut p): Parameters<WriteArgs>) -> CallToolResult {
-        if let Some(denied) = self.deny("fs.write", &mut p.workspace, Level::Write) {
+        if let Some(denied) = self
+            .deny("fs.write", &mut p.workspace, Level::Write)
+            .or_else(|| self.deny_risky("fs.write", &p.workspace, &[Some(&p.path)], false))
+        {
             return denied;
         }
         self.result(
@@ -601,7 +634,10 @@ impl Gateway {
         description = "Precisely replace literal text in an existing UTF-8 file using an authorized workspace and a relative path. By default old_string must match exactly once. Set replace_all=true to replace every match. The file must be at most 1 MiB before and after editing. Prefer fs_edit over fs_write for changes to existing files."
     )]
     fn fs_edit(&self, Parameters(mut p): Parameters<EditArgs>) -> CallToolResult {
-        if let Some(denied) = self.deny("fs.edit", &mut p.workspace, Level::Write) {
+        if let Some(denied) = self
+            .deny("fs.edit", &mut p.workspace, Level::Write)
+            .or_else(|| self.deny_risky("fs.edit", &p.workspace, &[Some(&p.path)], false))
+        {
             return denied;
         }
         self.result(
@@ -621,7 +657,20 @@ impl Gateway {
         description = "Create a directory (mkdir), rename a file/directory (rename), or delete it (remove). Relative paths only. recursive is explicit and defaults to false."
     )]
     fn fs_mutate(&self, Parameters(mut p): Parameters<MutateArgs>) -> CallToolResult {
-        if let Some(denied) = self.deny("fs.mutate", &mut p.workspace, Level::Write) {
+        if let Some(denied) = self
+            .deny("fs.mutate", &mut p.workspace, Level::Write)
+            .or_else(|| {
+                self.deny_risky(
+                    "fs.mutate",
+                    &p.workspace,
+                    &[
+                        Some(&p.path),
+                        p.destination.as_deref().filter(|_| p.action == "rename"),
+                    ],
+                    p.action == "remove",
+                )
+            })
+        {
             return denied;
         }
         self.result(
@@ -995,10 +1044,12 @@ mod tests {
                 Grant {
                     scope_id: open.id.clone(),
                     level,
+                    risky: false,
                 },
                 Grant {
                     scope_id: readonly.id.clone(),
                     level: Level::Read,
+                    risky: false,
                 },
             ]
         };
@@ -1070,6 +1121,28 @@ mod tests {
         );
         assert_eq!(g.fs_write(Parameters(write("open"))).is_error, Some(false));
         assert_eq!(fs::read_to_string(root.join("open/f.txt")).unwrap(), "y");
+        // Nothing in a Git directory can be changed, by path or by renaming into it.
+        fs::create_dir_all(root.join("open/.git/hooks")).unwrap();
+        let hook = serde_json::from_value(
+            json!({"workspace": "open", "path": ".git/hooks/pre-commit", "content": "x"}),
+        )
+        .unwrap();
+        let refused = g.fs_write(Parameters(hook));
+        assert_eq!(refused.is_error, Some(true));
+        assert!(refused.content[0].as_text().unwrap().text.contains(".git"));
+        let into = serde_json::from_value(json!({"workspace": "open", "action": "rename", "path": "f.txt", "destination": ".git/hooks/pre-commit"})).unwrap();
+        assert_eq!(g.fs_mutate(Parameters(into)).is_error, Some(true));
+        assert!(!root.join("open/.git/hooks/pre-commit").exists());
+        let remove = || {
+            serde_json::from_value(
+                json!({"workspace": "open", "action": "remove", "path": "f.txt"}),
+            )
+            .unwrap()
+        };
+        let refused = g.fs_mutate(Parameters(remove()));
+        assert_eq!(refused.is_error, Some(true));
+        assert!(refused.content[0].as_text().unwrap().text.contains("删除"));
+        assert!(root.join("open/f.txt").exists());
         let audits = store.audits().unwrap();
         assert!(audits[0].target.starts_with("[分享 guest]"));
 
@@ -1095,6 +1168,45 @@ mod tests {
             .contains("命令执行"));
         let list = serde_json::from_value(json!({"workspace": "open"})).unwrap();
         assert_eq!(g.execution_list(Parameters(list)).is_error, Some(true));
+
+        // Choosing risky operations for write allows deleting and changing .git there, at once.
+        shares::save(
+            &store,
+            ShareInput {
+                id: Some(id.clone()),
+                name: "guest".into(),
+                enabled: true,
+                expires_at: None,
+                grants: vec![
+                    Grant {
+                        scope_id: open.id.clone(),
+                        level: Level::Write,
+                        risky: true,
+                    },
+                    Grant {
+                        scope_id: readonly.id.clone(),
+                        level: Level::Read,
+                        risky: true,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        let stored = shares::get(&store, &id).unwrap();
+        assert!(stored.risky(&open.id) && !stored.risky(&readonly.id));
+        let listed = g.workspace_list().structured_content.unwrap();
+        assert_eq!(
+            listed["workspaces"][0]["permissions"],
+            json!(["read", "write", "create", "rename", "delete", "git"])
+        );
+        assert_eq!(listed["workspaces"][1]["permissions"], json!(["read"]));
+        let hook = serde_json::from_value(
+            json!({"workspace": "open", "path": ".git/hooks/pre-commit", "content": "x"}),
+        )
+        .unwrap();
+        assert_eq!(g.fs_write(Parameters(hook)).is_error, Some(false));
+        assert_eq!(g.fs_mutate(Parameters(remove())).is_error, Some(false));
+        assert!(!root.join("open/f.txt").exists());
     }
 
     #[test]

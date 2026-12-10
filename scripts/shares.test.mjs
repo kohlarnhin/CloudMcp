@@ -9,8 +9,8 @@ const scopes = [
 ];
 
 test('the summary lists granted directories in directory order', () => {
-  const share = { grants: [{ scope_id: 'b', level: 'read' }, { scope_id: 'a', level: 'write' }] };
-  assert.equal(grantSummary(share, scopes), 'app 读写 · docs 只读');
+  const share = { grants: [{ scope_id: 'b', level: 'read' }, { scope_id: 'a', level: 'write' }, { scope_id: 'c', level: 'write', risky: true }] };
+  assert.equal(grantSummary(share, scopes), 'app 读写 · docs 只读 · private 读写·危险操作');
   assert.equal(grantSummary({ grants: [] }, scopes), '未开放目录');
   assert.equal(grantSummary({ grants: [{ scope_id: 'gone', level: 'read' }] }, scopes), '未开放目录');
 });

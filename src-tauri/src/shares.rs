@@ -1,11 +1,13 @@
 //! Shares: extra access tokens for the same MCP endpoint. Each share sees only the directories
 //! granted to it, each at its own level (read, or read and write), so one tunnel can serve
 //! several people with different access. Shares run no commands for now: command execution and
-//! the execution tools stay with the owner token, which keeps full access.
+//! the execution tools stay with the owner token, which keeps full access. Nor may a share change
+//! anything in a Git directory, whose hooks and config run when the owner next uses Git there.
 use crate::store::{err, now, AppResult, Scope, Store};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::{Component, Path};
 use std::sync::Mutex;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -20,7 +22,7 @@ static WRITE: Mutex<()> = Mutex::new(());
 pub enum Level {
     /// List, read, search and view images.
     Read,
-    /// Also write, edit, create, rename and delete files.
+    /// Also write, edit, create and rename files; deleting and changing .git needs `risky`.
     Write,
     /// Also run commands and the enabled local agents (Codex, Pi) in the directory. Only the
     /// owner token has it; a share cannot be granted it.
@@ -34,23 +36,29 @@ impl Level {
             Self::Execute => "读写与执行",
         }
     }
-    /// The permission names workspace_list reports for this level.
-    pub fn permissions(self) -> Vec<&'static str> {
-        let mut p = vec!["read"];
-        if self >= Self::Write {
-            p.extend(["write", "create", "rename", "delete"]);
-        }
-        if self >= Self::Execute {
-            p.push("execute");
-        }
-        p
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Grant {
     pub scope_id: String,
     pub level: Level,
+    /// With write: also delete files and directories and change anything in a Git directory,
+    /// whose hooks and config run when the owner next uses Git there. Off unless chosen.
+    #[serde(default)]
+    pub risky: bool,
+}
+impl Grant {
+    /// The permission names workspace_list reports to a share for this directory.
+    pub fn permissions(&self) -> Vec<&'static str> {
+        let mut p = vec!["read"];
+        if self.level >= Level::Write {
+            p.extend(["write", "create", "rename"]);
+            if self.risky {
+                p.extend(["delete", "git"]);
+            }
+        }
+        p
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -76,11 +84,16 @@ impl Share {
     pub fn active(&self) -> bool {
         self.enabled && !self.expired()
     }
+    pub fn grant(&self, scope_id: &str) -> Option<&Grant> {
+        self.grants.iter().find(|g| g.scope_id == scope_id)
+    }
     pub fn level(&self, scope_id: &str) -> Option<Level> {
-        self.grants
-            .iter()
-            .find(|g| g.scope_id == scope_id)
-            .map(|g| g.level)
+        self.grant(scope_id).map(|g| g.level)
+    }
+    /// Whether the share may delete and change Git directories in this directory.
+    pub fn risky(&self, scope_id: &str) -> bool {
+        self.grant(scope_id)
+            .is_some_and(|g| g.risky && g.level >= Level::Write)
     }
     /// The share as the window shows it: no token, which the window asks for separately.
     pub fn public(&self) -> Value {
@@ -202,7 +215,10 @@ fn validate(store: &Store, input: &ShareInput, others: &[Share]) -> AppResult<()
 }
 
 /// Creates a share (with a new token) or changes one.
-pub fn save(store: &Store, input: ShareInput) -> AppResult<Value> {
+pub fn save(store: &Store, mut input: ShareInput) -> AppResult<Value> {
+    for g in &mut input.grants {
+        g.risky &= g.level == Level::Write;
+    }
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut shares = list(store)?;
     let index = match &input.id {
@@ -314,6 +330,39 @@ pub fn command_roots(store: &Store, share: Option<&str>) -> AppResult<Vec<Scope>
 }
 const NO_COMMANDS: &str = "分享暂不开放命令执行";
 
+pub const GIT_DENIED: &str = "此分享未开启「允许危险操作」，不能修改 .git 目录里的文件";
+pub const DELETE_DENIED: &str = "此分享未开启「允许危险操作」，不能删除文件或目录";
+/// Whether a path a share wants to change, relative to the workspace `base`, lies in a Git
+/// directory: by name at any depth (any case, as on macOS), or through a symlink that leads there.
+pub fn touches_git(base: &Path, rel: &str) -> bool {
+    let is_git = |p: &Path| {
+        p.components().any(|c| {
+            matches!(c, Component::Normal(n) if n.to_string_lossy().eq_ignore_ascii_case(".git"))
+        })
+    };
+    if is_git(Path::new(rel)) {
+        return true;
+    }
+    // The deepest part of the path that exists, resolved, shows where a symlink really leads.
+    let real_base = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    // A directory granted from inside a Git directory is all Git directory.
+    if is_git(&real_base) {
+        return true;
+    }
+    let mut p = base.join(rel);
+    loop {
+        if let Ok(real) = p.canonicalize() {
+            return match real.strip_prefix(&real_base) {
+                Ok(inside) => is_git(inside),
+                Err(_) => true,
+            };
+        }
+        if !p.pop() {
+            return false;
+        }
+    }
+}
+
 /// Who is calling the MCP endpoint: the owner token or one share.
 #[derive(Clone)]
 pub enum Access {
@@ -375,6 +424,11 @@ impl Access {
         match self {
             Self::Owner => Ok(json!({"workspaces": store.scopes()?, "permissions": ALL})),
             Self::Share(share) => {
+                // List the grants as they are now, as check does.
+                let share = match get(store, &share.id) {
+                    Ok(now) if now.active() && now.token == share.token => now,
+                    _ => return Err("分享已停用、过期或令牌已更新".into()),
+                };
                 let scopes = if store.config().disk_mode {
                     Vec::new()
                 } else {
@@ -383,9 +437,9 @@ impl Access {
                 let entries: Vec<Value> = scopes
                     .into_iter()
                     .filter_map(|scope| {
-                        let level = share.level(&scope.id)?;
+                        let grant = share.grant(&scope.id)?;
                         let mut v = json!(scope);
-                        v["permissions"] = json!(level.permissions());
+                        v["permissions"] = json!(grant.permissions());
                         Some(v)
                     })
                     .collect();
@@ -424,6 +478,7 @@ mod tests {
                 grants: vec![Grant {
                     scope_id: a.clone(),
                     level: Level::Read,
+                    risky: false,
                 }],
             },
         )
@@ -485,6 +540,7 @@ mod tests {
                 grants: vec![Grant {
                     scope_id: a.clone(),
                     level: Level::Write,
+                    risky: false,
                 }],
             },
         )
@@ -503,6 +559,47 @@ mod tests {
     }
 
     #[test]
+    fn git_directories_are_found_by_name_and_through_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        std::fs::create_dir_all(base.join("repo/.git/hooks")).unwrap();
+        std::fs::create_dir(base.join("src")).unwrap();
+        std::os::unix::fs::symlink("repo/.git", base.join("link")).unwrap();
+        for rel in [
+            ".git",
+            ".git/hooks/pre-commit",
+            ".GIT/config",
+            "sub/.git",
+            "repo/.git/config",
+            "link/hooks/pre-commit",
+            "link",
+        ] {
+            assert!(touches_git(base, rel), "{rel} is in a Git directory");
+        }
+        for rel in [
+            "src/main.rs",
+            "new.txt",
+            "repo/README.md",
+            ".gitignore",
+            ".github/workflows/ci.yml",
+        ] {
+            assert!(!touches_git(base, rel), "{rel} is not in a Git directory");
+        }
+        assert!(touches_git(&base.join("repo/.git/hooks"), "pre-commit"));
+        assert!(touches_git(&base.join("link"), "config"));
+
+        // A grant saved before risky existed reads as not risky, and permissions follow it.
+        let old: Grant = serde_json::from_str(r#"{"scope_id":"a","level":"write"}"#).unwrap();
+        assert!(!old.risky);
+        assert_eq!(old.permissions(), ["read", "write", "create", "rename"]);
+        let risky = Grant { risky: true, ..old };
+        assert_eq!(
+            risky.permissions(),
+            ["read", "write", "create", "rename", "delete", "git"]
+        );
+    }
+
+    #[test]
     fn grants_follow_directories_and_names_stay_unique() {
         let (_t, store, a, b) = setup();
         let input = |name: &str, grants: Vec<Grant>| ShareInput {
@@ -515,6 +612,7 @@ mod tests {
         let g = |id: &str, level| Grant {
             scope_id: id.into(),
             level,
+            risky: false,
         };
         let id = save(
             &store,

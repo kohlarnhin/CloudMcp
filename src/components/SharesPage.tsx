@@ -134,7 +134,7 @@ export function SharesPage({ data, action, onOpenDirectories }: {
     </Empty>}
 
     <p className="px-1 text-xs leading-relaxed text-muted-foreground">
-      分享只能浏览和读写你开放的目录，不能运行命令，也用不了 MCP 转发、Skill、Codex、Pi 和 Codex Portal。
+      分享只能浏览和读写你开放的目录，不能运行命令，也用不了 MCP 转发、Skill、Codex、Pi 和 Codex Portal。删除和修改 .git 需要在读写目录上勾选「允许危险操作」。
     </p>
 
     {(dialog?.kind === 'create' || dialog?.kind === 'edit') && <ShareDialog

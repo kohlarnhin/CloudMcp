@@ -174,6 +174,7 @@ mod tests {
                 grants: vec![Grant {
                     scope_id: shared.id,
                     level: Level::Read,
+                    risky: false,
                 }],
             },
         )

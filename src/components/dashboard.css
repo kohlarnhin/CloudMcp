@@ -676,3 +676,13 @@ button.status-tile:hover { border-color: rgba(0, 0, 0, .18); }
   padding: 8px 10px 8px 13px;
 }
 .share-grant-row + .share-grant-row { border-top: .5px solid var(--h1-line); }
+.share-grant-risky {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: hsl(var(--muted-foreground));
+}
+.share-grant-risky input { flex: none; margin-top: 3px; accent-color: hsl(var(--destructive)); }

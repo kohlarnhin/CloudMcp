@@ -10,7 +10,7 @@ export type GrantChoice = ShareLevel | 'none';
 export const grantChoices: Array<{ value: GrantChoice; label: string; title: string }> = [
   { value: 'none', label: '不开放', title: '对方看不到这个目录' },
   { value: 'read', label: '只读', title: '浏览、读取、搜索文件' },
-  { value: 'write', label: '读写', title: '还可以新建、修改、重命名、删除文件' },
+  { value: 'write', label: '读写', title: '还可以新建、修改、重命名文件；删除需另外勾选' },
 ];
 
 export type ShareState = 'active' | 'disabled' | 'expired' | 'paused';
@@ -31,7 +31,9 @@ export const shareStateLabels: Record<ShareState, string> = {
 export function grantList(share: Pick<Share, 'grants'>, scopes: Scope[]) {
   return scopes.flatMap(scope => {
     const grant = share.grants.find(g => g.scope_id === scope.id);
-    return grant ? [{ id: scope.id, name: scope.name, level: levelLabels[grant.level] }] : [];
+    if (!grant) return [];
+    const risky = grant.level === 'write' && grant.risky;
+    return [{ id: scope.id, name: scope.name, level: levelLabels[grant.level] + (risky ? '·危险操作' : '') }];
   });
 }
 
