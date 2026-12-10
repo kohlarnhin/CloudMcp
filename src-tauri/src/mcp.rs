@@ -34,10 +34,18 @@ pub struct Gateway {
     access: Access,
     tool_router: ToolRouter<Self>,
 }
-/// Tools a share never gets: they act outside the granted directories.
-const OWNER_ONLY_TOOLS: [&str; 8] = [
+/// Tools a share never gets: they act outside the granted directories, or run commands, which
+/// shares may not do for now. A share only lists, reads, searches and (with write) edits files.
+const OWNER_ONLY_TOOLS: [&str; 15] = [
     "codex_exec",
     "pi_exec",
+    "command_exec",
+    "execution_list",
+    "execution_get",
+    "execution_wait",
+    "execution_output",
+    "execution_cancel",
+    "execution_review",
     "proxy_list",
     "proxy_tools",
     "proxy_call",
@@ -45,9 +53,6 @@ const OWNER_ONLY_TOOLS: [&str; 8] = [
     "skill_read",
     "codex_portal",
 ];
-/// Tools a share gets only with execute access to at least one directory. Codex and Pi run with
-/// the owner's full access, so a share never gets them.
-const EXECUTE_TOOLS: [&str; 1] = ["command_exec"];
 impl Gateway {
     /// A gateway for the owner token.
     #[cfg(test)]
@@ -124,19 +129,14 @@ impl Gateway {
             for name in OWNER_ONLY_TOOLS {
                 tool_router.remove_route(name);
             }
-            if !share.can_execute() {
-                for name in EXECUTE_TOOLS {
-                    tool_router.remove_route(name);
-                }
-            }
-            if let Some(route) = tool_router.map.get_mut("command_exec") {
-                route.attr.description = Some(SHARE_COMMAND_EXEC.into());
+            if let Some(route) = tool_router.map.get_mut("workspace_list") {
+                route.attr.description = Some(SHARE_WORKSPACE_LIST.into());
             }
             proxied.clear();
             skills.clear();
             // The owner's own prompt and delegation settings stay private to the owner token.
             instructions = format!(
-                "CloudMCP gives this connection, the share \"{}\", access to some directories on another person's machine. Start with workspace_list: use a workspace's NAME as workspace, and each entry lists its permissions (read; write, create, rename and delete; execute for command_exec). Read with fs_read line mode, find code with fs_search, and change existing files with fs_edit. Calls beyond a workspace's permissions are refused, and execution tools show only the executions this share started.",
+                "CloudMCP gives this connection, the share \"{}\", access to some directories on another person's machine. Start with workspace_list: use a workspace's NAME as workspace, and each entry lists its permissions (read; or also write, create, rename and delete). Read with fs_read line mode, find code with fs_search, and change existing files with fs_edit. This connection cannot run commands. Calls beyond a workspace's permissions are refused.",
                 share.name
             );
         }
@@ -296,9 +296,8 @@ struct SearchArgs {
     path: String,
     query: String,
 }
+const SHARE_WORKSPACE_LIST: &str = "List the directories this share may use, each with its permissions: read, or also write, create, rename and delete. Use a directory's name as workspace for the file tools. This connection cannot run commands.";
 const COMMAND_EXEC_DIRECT: &str = "Start a durably recorded shell command in an authorized directory, identified by workspace name. Codex is not the default delegate, so this is the build and delivery tool: the macOS sandbox keeps writes to authorized directories, toolchain caches and temp directories, while HOME is the user's real home with Git/SSH config, Rust (cargo, rustup), Node (pnpm, npm, yarn, bun) and Xcode command line tools available. Execution timeout defaults to the local setting (1 hour), up to 86400 seconds. wait_seconds only controls this response (0–10 seconds); a running process continues independently of HTTP and remote-agent disconnection; use execution_wait for long builds and tests. Reuse request_id on retries. Returns run_id, status and bounded output.";
-
-const SHARE_COMMAND_EXEC: &str = "Start a durably recorded shell command in a workspace this share may execute in, identified by workspace name. The command runs in the owner's system sandbox with the developer toolchain and may write only to the workspaces this share can execute in, plus temp and toolchain cache directories. Execution timeout defaults to the owner's setting, up to 86400 seconds. wait_seconds only controls this response (0–10 seconds); the process continues after HTTP disconnects; use execution_wait for long builds and tests. Reuse request_id on retries. Returns run_id, status and bounded output.";
 
 const DEFAULT_NONE_NOTE: &str = " Default delegation is none: do all of the work yourself with the file and command tools, including fixes for accepted review findings.";
 const DEFAULT_PI_NOTE: &str = " Default delegation is Pi: delegate all of the work to pi_exec with delegation=implement, including fixes for accepted review findings.";
@@ -426,7 +425,7 @@ impl Gateway {
         Parameters(mut p): Parameters<executions::ListArgs>,
     ) -> CallToolResult {
         let workspace = p.workspace.clone();
-        if let Some(denied) = self.deny("execution.list", &mut p.workspace, Level::Read) {
+        if let Some(denied) = self.deny("execution.list", &mut p.workspace, Level::Execute) {
             return denied;
         }
         let share = self.access.share_id();
@@ -441,7 +440,8 @@ impl Gateway {
     )]
     fn execution_get(&self, Parameters(mut p): Parameters<executions::RunArgs>) -> CallToolResult {
         let id = p.run_id.clone();
-        if let Some(denied) = self.deny_run("execution.get", &mut p.workspace, &id, Level::Read) {
+        if let Some(denied) = self.deny_run("execution.get", &mut p.workspace, &id, Level::Execute)
+        {
             return denied;
         }
         self.result("execution.get", &id, executions::get(&self.store, p))
@@ -454,7 +454,8 @@ impl Gateway {
         Parameters(mut p): Parameters<executions::OutputArgs>,
     ) -> CallToolResult {
         let id = p.run_id.clone();
-        if let Some(denied) = self.deny_run("execution.output", &mut p.workspace, &id, Level::Read)
+        if let Some(denied) =
+            self.deny_run("execution.output", &mut p.workspace, &id, Level::Execute)
         {
             return denied;
         }
@@ -468,13 +469,14 @@ impl Gateway {
         Parameters(mut p): Parameters<executions::WaitArgs>,
     ) -> CallToolResult {
         let id = p.run_id.clone();
-        if let Some(denied) = self.deny_run("execution.wait", &mut p.workspace, &id, Level::Read) {
+        if let Some(denied) = self.deny_run("execution.wait", &mut p.workspace, &id, Level::Execute)
+        {
             return denied;
         }
         let mut workspace = p.workspace.clone();
         let result = executions::wait(self.store.clone(), p).await;
         // The wait can last most of a minute; a share revoked meanwhile gets no result.
-        if let Some(denied) = self.deny("execution.wait", &mut workspace, Level::Read) {
+        if let Some(denied) = self.deny("execution.wait", &mut workspace, Level::Execute) {
             return denied;
         }
         self.result("execution.wait", &id, result)
@@ -988,15 +990,11 @@ mod tests {
         settings.codex_enabled = true;
         settings.codex_path = "codex".into();
         store.save_settings(settings).unwrap();
-        let grants = |execute: bool| {
+        let grants = |level: Level| {
             vec![
                 Grant {
                     scope_id: open.id.clone(),
-                    level: if execute {
-                        Level::Execute
-                    } else {
-                        Level::Write
-                    },
+                    level,
                 },
                 Grant {
                     scope_id: readonly.id.clone(),
@@ -1011,7 +1009,7 @@ mod tests {
                 name: "guest".into(),
                 enabled: true,
                 expires_at: None,
-                grants: grants(false),
+                grants: grants(Level::Write),
             },
         )
         .unwrap()["id"]
@@ -1026,7 +1024,7 @@ mod tests {
         };
 
         let g = gateway();
-        for name in OWNER_ONLY_TOOLS.iter().chain(EXECUTE_TOOLS.iter()) {
+        for name in OWNER_ONLY_TOOLS {
             assert!(!g.tool_router.has_route(name), "{name} must be hidden");
         }
         assert!(g
@@ -1034,6 +1032,12 @@ mod tests {
             .instructions
             .unwrap()
             .contains("share \"guest\""));
+        let listing = g.tool_router.get("workspace_list").unwrap();
+        assert!(!listing
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("execution"));
         let listed = g.workspace_list().structured_content.unwrap();
         let names: Vec<_> = listed["workspaces"]
             .as_array()
@@ -1069,25 +1073,27 @@ mod tests {
         let audits = store.audits().unwrap();
         assert!(audits[0].target.starts_with("[分享 guest]"));
 
-        // Execute access offers command and Codex tools, but only for that workspace.
-        shares::save(
+        // Shares cannot be granted execute, and a call that reaches a command is refused.
+        assert!(shares::save(
             &store,
             ShareInput {
                 id: Some(id.clone()),
                 name: "guest".into(),
                 enabled: true,
                 expires_at: None,
-                grants: grants(true),
+                grants: grants(Level::Execute),
             },
         )
-        .unwrap();
-        let g = gateway();
-        assert!(g.tool_router.has_route("command_exec") && !g.tool_router.has_route("codex_exec"));
-        assert!(!g.tool_router.has_route("codex_portal"));
-        let cmd =
-            serde_json::from_value(json!({"workspace": "readonly", "command": "true"})).unwrap();
-        assert_eq!(g.command_exec(Parameters(cmd)).await.is_error, Some(true));
-        let list = serde_json::from_value(json!({"workspace": "hidden"})).unwrap();
+        .is_err());
+        let cmd = serde_json::from_value(json!({"workspace": "open", "command": "true"})).unwrap();
+        let refused = g.command_exec(Parameters(cmd)).await;
+        assert_eq!(refused.is_error, Some(true));
+        assert!(refused.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("命令执行"));
+        let list = serde_json::from_value(json!({"workspace": "open"})).unwrap();
         assert_eq!(g.execution_list(Parameters(list)).is_error, Some(true));
     }
 

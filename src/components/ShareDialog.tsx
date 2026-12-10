@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { Loader2, TriangleAlert } from 'lucide-react';
+import { Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { native } from '../lib/desktop';
 import { clientConfig } from '../lib/connection';
-import { expiresAt, expiryChoices, grantChoices, hasExecute, type ExpiryChoice, type GrantChoice } from '../lib/shares';
+import { expiresAt, expiryChoices, grantChoices, type ExpiryChoice, type GrantChoice } from '../lib/shares';
 import { shortPath } from '../lib/format';
 import type { Scope, Share } from '../types';
 import { CopyButton } from './CopyButton';
@@ -30,7 +30,6 @@ export function ShareDialog({ share, scopes, publicUrl, diskMode, onSaved, onClo
     Object.fromEntries(scopes.map(scope => [scope.id, share?.grants.find(g => g.scope_id === scope.id)?.level ?? 'none'])));
   const [saving, setSaving] = useState(false);
   const [created, setCreated] = useState<Share | null>(null);
-  const execute = hasExecute(grants);
   const expiries = share ? expiryChoices : expiryChoices.filter(c => c.value !== 'keep');
 
   const save = async () => {
@@ -116,10 +115,6 @@ export function ShareDialog({ share, scopes, publicUrl, diskMode, onSaved, onClo
                 options={grantChoices} onChange={level => setGrants(current => ({ ...current, [scope.id]: level }))} />
             </li>)}
           </ul>
-          {execute && <p className="share-warning" data-share-execute-warning>
-            <TriangleAlert size={14} aria-hidden="true" />
-            执行可以在这个目录里运行命令。命令只能写有执行权限的目录，但能读到本机的开发工具配置和凭据，比如 Git 和 SSH。只给信任的人。
-          </p>}
         </section>
 
         <div className="flex justify-end gap-2">

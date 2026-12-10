@@ -5,7 +5,7 @@ export interface Scope {
   created_at: string;
 }
 
-export type ShareLevel = 'read' | 'write' | 'execute';
+export type ShareLevel = 'read' | 'write';
 
 export interface ShareGrant {
   scope_id: string;

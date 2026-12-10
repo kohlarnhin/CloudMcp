@@ -59,7 +59,7 @@ const shares: Share[] = [
   { id: 'share-wang', name: '小王的电脑', enabled: true, expires_at: null, expired: false, created_at: 'Mon 2026-12-07 10:00 AM CST (UTC+08:00)',
     grants: [{ scope_id: app.id, level: 'write' }, { scope_id: docs.id, level: 'read' }] },
   { id: 'share-ci', name: '构建机', enabled: true, expires_at: '2026-12-17T02:00:00Z', expired: false, created_at: 'Tue 2026-12-08 9:00 AM CST (UTC+08:00)',
-    grants: [{ scope_id: design.id, level: 'execute' }] },
+    grants: [{ scope_id: design.id, level: 'read' }] },
   { id: 'share-old', name: '临时协作', enabled: false, expires_at: null, expired: false, created_at: 'Tue 2026-12-01 9:00 AM CST (UTC+08:00)', grants: [] },
 ];
 const runs = [

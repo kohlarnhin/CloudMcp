@@ -676,13 +676,3 @@ button.status-tile:hover { border-color: rgba(0, 0, 0, .18); }
   padding: 8px 10px 8px 13px;
 }
 .share-grant-row + .share-grant-row { border-top: .5px solid var(--h1-line); }
-.share-warning {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  padding-inline: 4px;
-  font-size: 12px;
-  line-height: 1.5;
-  color: hsl(var(--warning-foreground, var(--destructive)));
-}
-.share-warning > svg { flex: none; margin-top: 2px; }

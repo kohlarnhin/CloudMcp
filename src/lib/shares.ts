@@ -3,7 +3,6 @@ import type { Scope, Share, ShareLevel } from '../types.ts';
 export const levelLabels: Record<ShareLevel, string> = {
   read: '只读',
   write: '读写',
-  execute: '执行',
 };
 
 /** The choices for one directory in the share dialog; `none` leaves it out of the share. */
@@ -12,7 +11,6 @@ export const grantChoices: Array<{ value: GrantChoice; label: string; title: str
   { value: 'none', label: '不开放', title: '对方看不到这个目录' },
   { value: 'read', label: '只读', title: '浏览、读取、搜索文件' },
   { value: 'write', label: '读写', title: '还可以新建、修改、重命名、删除文件' },
-  { value: 'execute', label: '执行', title: '还可以在这个目录里运行命令' },
 ];
 
 export type ShareState = 'active' | 'disabled' | 'expired' | 'paused';
@@ -57,8 +55,4 @@ export function expiresAt(choice: ExpiryChoice, current: string | null, now = Da
   if (choice === 'keep') return current;
   if (choice === 'never') return null;
   return new Date(now + Number(choice) * 86_400_000).toISOString();
-}
-
-export function hasExecute(grants: Record<string, GrantChoice>) {
-  return Object.values(grants).includes('execute');
 }

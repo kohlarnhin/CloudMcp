@@ -1,6 +1,7 @@
 //! Shares: extra access tokens for the same MCP endpoint. Each share sees only the directories
-//! granted to it, each at its own level (read, write, or write plus command execution), so one
-//! tunnel can serve several people with different access. The owner token keeps full access.
+//! granted to it, each at its own level (read, or read and write), so one tunnel can serve
+//! several people with different access. Shares run no commands for now: command execution and
+//! the execution tools stay with the owner token, which keeps full access.
 use crate::store::{err, now, AppResult, Scope, Store};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -17,11 +18,12 @@ static WRITE: Mutex<()> = Mutex::new(());
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
-    /// List, read, search and view images; read its own execution records.
+    /// List, read, search and view images.
     Read,
     /// Also write, edit, create, rename and delete files.
     Write,
-    /// Also run commands and the enabled local agents (Codex, Pi) in the directory.
+    /// Also run commands and the enabled local agents (Codex, Pi) in the directory. Only the
+    /// owner token has it; a share cannot be granted it.
     Execute,
 }
 impl Level {
@@ -80,9 +82,6 @@ impl Share {
             .find(|g| g.scope_id == scope_id)
             .map(|g| g.level)
     }
-    pub fn can_execute(&self) -> bool {
-        self.grants.iter().any(|g| g.level == Level::Execute)
-    }
     /// The share as the window shows it: no token, which the window asks for separately.
     pub fn public(&self) -> Value {
         json!({
@@ -124,7 +123,14 @@ pub fn list(store: &Store) -> AppResult<Vec<Share>> {
         })
         .ok();
     match raw {
-        Some(raw) => serde_json::from_str(&raw).map_err(err),
+        Some(raw) => {
+            let mut shares: Vec<Share> = serde_json::from_str(&raw).map_err(err)?;
+            // Shares run no commands: an execute grant saved by an earlier build reads as write.
+            for g in shares.iter_mut().flat_map(|s| s.grants.iter_mut()) {
+                g.level = g.level.min(Level::Write);
+            }
+            Ok(shares)
+        }
         None => Ok(Vec::new()),
     }
 }
@@ -184,6 +190,9 @@ fn validate(store: &Store, input: &ShareInput, others: &[Share]) -> AppResult<()
         if !scopes.iter().any(|s| s.id == g.scope_id) {
             return Err("授权的目录不存在或已撤销，请刷新后重试".into());
         }
+        if g.level > Level::Write {
+            return Err("分享暂不开放命令执行，目录只能授予只读或读写".into());
+        }
         if seen.contains(&&g.scope_id) {
             return Err("同一目录只能授权一次".into());
         }
@@ -192,8 +201,7 @@ fn validate(store: &Store, input: &ShareInput, others: &[Share]) -> AppResult<()
     Ok(())
 }
 
-/// Creates a share (with a new token) or changes one. Lowering a directory below execute, or
-/// disabling the share, stops the executions it started there.
+/// Creates a share (with a new token) or changes one.
 pub fn save(store: &Store, input: ShareInput) -> AppResult<Value> {
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut shares = list(store)?;
@@ -225,21 +233,6 @@ pub fn save(store: &Store, input: ShareInput) -> AppResult<Value> {
             };
             shares[i] = share.clone();
             persist(store, &shares)?;
-            let lost: Vec<String> = old
-                .grants
-                .iter()
-                .filter(|g| g.level == Level::Execute)
-                .filter(|g| !share.active() || share.level(&g.scope_id) != Some(Level::Execute))
-                .map(|g| g.scope_id.clone())
-                .collect();
-            if !lost.is_empty() {
-                crate::executions::cancel_share(
-                    store,
-                    &share.id,
-                    Some(&lost),
-                    "分享的执行权限已收回",
-                )?;
-            }
             store.audit("share.update", &share.name, true);
             share
         }
@@ -311,22 +304,15 @@ pub fn forget_scope(store: &Store, scope_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// The directories a command may write to: every workspace for the owner; for a share, only the
-/// directories it may execute in, and none once it is no longer active.
+/// The directories a command may write to: every workspace for the owner. Shares run no
+/// commands, so a share's execution (one left from an earlier build) is refused and stopped.
 pub fn command_roots(store: &Store, share: Option<&str>) -> AppResult<Vec<Scope>> {
-    let Some(id) = share else {
-        return store.scopes();
-    };
-    let share = get(store, id)?;
-    if !share.active() || store.config().disk_mode {
-        return Err("分享已停用、过期或整盘模式下暂停".into());
+    match share {
+        None => store.scopes(),
+        Some(_) => Err(NO_COMMANDS.into()),
     }
-    Ok(store
-        .stored_scopes()?
-        .into_iter()
-        .filter(|s| share.level(&s.id) == Some(Level::Execute))
-        .collect())
 }
+const NO_COMMANDS: &str = "分享暂不开放命令执行";
 
 /// Who is calling the MCP endpoint: the owner token or one share.
 #[derive(Clone)]
@@ -360,6 +346,9 @@ impl Access {
         let Some(share) = self.share() else {
             return store.scope(workspace);
         };
+        if need > Level::Write {
+            return Err(NO_COMMANDS.into());
+        }
         let share = match get(store, &share.id) {
             Ok(now) if now.active() && now.token == share.token => now,
             _ => return Err("分享已停用、过期或令牌已更新".into()),
@@ -495,26 +484,21 @@ mod tests {
                 expires_at: None,
                 grants: vec![Grant {
                     scope_id: a.clone(),
-                    level: Level::Execute,
+                    level: Level::Write,
                 }],
             },
         )
         .unwrap();
         assert!(by_token(&store, &token).is_some());
-        let roots: Vec<String> = command_roots(&store, Some(&id))
-            .unwrap()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
-        assert_eq!(
-            roots,
-            ["a"],
-            "commands write only where the share may execute"
-        );
+        // Shares run no commands, whatever they are granted.
+        let access = Access::Share(by_token(&store, &token).unwrap());
+        assert!(access.check(&store, "a", Level::Write).is_ok());
+        assert!(access.check(&store, "a", Level::Execute).is_err());
+        assert!(command_roots(&store, Some(&id)).is_err());
         assert_eq!(command_roots(&store, None).unwrap().len(), 2);
         let rotated = rotate(&store, &id).unwrap();
         assert!(by_token(&store, &token).is_none());
-        assert!(by_token(&store, &rotated).unwrap().can_execute());
+        assert!(by_token(&store, &rotated).is_some());
         assert!(by_token(&store, "").is_none());
     }
 
@@ -543,6 +527,12 @@ mod tests {
         assert!(save(&store, input("bob", vec![])).is_err());
         assert!(save(&store, input(" bob", vec![])).is_err());
         assert!(save(&store, input("x", vec![g("missing", Level::Read)])).is_err());
+        assert!(save(&store, input("x", vec![g(&a, Level::Execute)])).is_err());
+        // An execute grant saved by an earlier build reads as write.
+        let mut stored = list(&store).unwrap();
+        stored[0].grants[0].level = Level::Execute;
+        persist(&store, &stored).unwrap();
+        assert_eq!(get(&store, &id).unwrap().level(&a), Some(Level::Write));
         assert!(save(
             &store,
             input("x", vec![g(&a, Level::Read), g(&a, Level::Write)])

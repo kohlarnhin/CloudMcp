@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { expiresAt, grantChoices, grantSummary, hasExecute, shareState } from '../src/lib/shares.ts';
+import { expiresAt, grantChoices, grantSummary, shareState } from '../src/lib/shares.ts';
 
 const scopes = [
   { id: 'a', name: 'app', path: '~/app', created_at: '' },
@@ -9,8 +9,8 @@ const scopes = [
 ];
 
 test('the summary lists granted directories in directory order', () => {
-  const share = { grants: [{ scope_id: 'b', level: 'read' }, { scope_id: 'a', level: 'execute' }] };
-  assert.equal(grantSummary(share, scopes), 'app 执行 · docs 只读');
+  const share = { grants: [{ scope_id: 'b', level: 'read' }, { scope_id: 'a', level: 'write' }] };
+  assert.equal(grantSummary(share, scopes), 'app 读写 · docs 只读');
   assert.equal(grantSummary({ grants: [] }, scopes), '未开放目录');
   assert.equal(grantSummary({ grants: [{ scope_id: 'gone', level: 'read' }] }, scopes), '未开放目录');
 });
@@ -30,8 +30,6 @@ test('expiry choices map to a time from now, none, or the current value', () => 
   assert.equal(expiresAt('keep', '2026-02-01T00:00:00Z', now), '2026-02-01T00:00:00Z');
 });
 
-test('levels go from hidden to execute and execute is flagged', () => {
-  assert.deepEqual(grantChoices.map(c => c.value), ['none', 'read', 'write', 'execute']);
-  assert.equal(hasExecute({ a: 'read', b: 'none' }), false);
-  assert.equal(hasExecute({ a: 'execute' }), true);
+test('a share gets read or write, never command execution', () => {
+  assert.deepEqual(grantChoices.map(c => c.value), ['none', 'read', 'write']);
 });

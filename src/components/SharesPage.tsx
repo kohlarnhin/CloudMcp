@@ -134,21 +134,21 @@ export function SharesPage({ data, action, onOpenDirectories }: {
     </Empty>}
 
     <p className="px-1 text-xs leading-relaxed text-muted-foreground">
-      分享用不了 MCP 转发、Skill、Codex、Pi 和 Codex Portal，只能看到自己启动的执行记录。删除、停用、到期或收回执行权限时，它正在运行的命令会停止。
+      分享只能浏览和读写你开放的目录，不能运行命令，也用不了 MCP 转发、Skill、Codex、Pi 和 Codex Portal。
     </p>
 
     {(dialog?.kind === 'create' || dialog?.kind === 'edit') && <ShareDialog
       share={dialog.kind === 'edit' ? dialog.share : undefined} scopes={data.scopes} publicUrl={publicUrl} diskMode={data.settings.disk_mode}
       onSaved={async () => { await action('snapshot'); }} onClose={() => setDialog(null)} />}
     {dialog?.kind === 'rotate' && <ConfirmDialog title={`更新「${dialog.share.name}」的令牌？`}
-      description="旧令牌立即失效，这个分享正在运行的命令会停止。更新后把新的连接配置发给对方。" confirm="更新令牌"
+      description="旧令牌立即失效。更新后把新的连接配置发给对方。" confirm="更新令牌"
       onConfirm={async () => {
         const done = await action('share_rotate', { id: dialog.share.id });
         if (done) toast.success('令牌已更新，请重新复制配置');
         return done;
       }} onClose={() => setDialog(null)} />}
     {dialog?.kind === 'remove' && <ConfirmDialog title={`删除分享「${dialog.share.name}」？`}
-      description="对方会立即断开，这个分享正在运行的命令会停止。目录和已有文件改动不受影响。" confirm="删除分享" destructive
+      description="对方会立即断开。目录和已有文件改动不受影响。" confirm="删除分享" destructive
       onConfirm={() => action('share_remove', { id: dialog.share.id })} onClose={() => setDialog(null)} />}
   </>;
 }
