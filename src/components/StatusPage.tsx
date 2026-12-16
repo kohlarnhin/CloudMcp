@@ -3,12 +3,17 @@ import { Cloud, Loader2, LogOut, Play, Settings2, Square, TriangleAlert } from '
 import { toast } from 'sonner';
 import type { SnapshotAction } from '../hooks/useSnapshot';
 import { clientConfig, localEndpoint, publicEndpoint, tunnelTone } from '../lib/connection';
-import { native } from '../lib/desktop';
+import { activeNode, native } from '../lib/desktop';
 import { runningCount } from '../lib/executions';
 import type { Snapshot } from '../types';
 import { CopyButton } from './CopyButton';
 
-const PUBLIC_URL_KEY = 'cloudmcp.connection.last-public-url';
+/**
+ * The address the user last copied or acknowledged, kept per device: every node has its own
+ * tunnel, so comparing one node's address with another's would report a change that never happened.
+ * This Mac keeps the original key so an acknowledgement saved before nodes existed still counts.
+ */
+const PUBLIC_URL_KEY = 'cloudmcp.connection.last-public-url' + (activeNode ? `:${activeNode}` : '');
 
 function readPublicUrl() {
   try { return localStorage.getItem(PUBLIC_URL_KEY); }
