@@ -247,7 +247,8 @@
   .h1-tag {
     min-height: 25px;
     padding: 3px 11px;
-    background: var(--h1-track);
+    border: .5px solid var(--card-border);
+    background: transparent;
     font-size: 12px;
     line-height: 17px;
   }
