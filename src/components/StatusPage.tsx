@@ -3,17 +3,19 @@ import { Cloud, Loader2, LogOut, Play, Settings2, Square, TriangleAlert } from '
 import { toast } from 'sonner';
 import type { SnapshotAction } from '../hooks/useSnapshot';
 import { clientConfig, localEndpoint, publicEndpoint, tunnelTone } from '../lib/connection';
-import { activeNode, native } from '../lib/desktop';
+import { acknowledgedUrlKey, activeNode, native } from '../lib/desktop';
 import { runningCount } from '../lib/executions';
 import type { Snapshot } from '../types';
 import { CopyButton } from './CopyButton';
 
 /**
- * The address the user last copied or acknowledged, kept per device: every node has its own
- * tunnel, so comparing one node's address with another's would report a change that never happened.
- * This Mac keeps the original key so an acknowledgement saved before nodes existed still counts.
+ * The address the user last copied or acknowledged on this device. Comparing one node's address with
+ * another's reported a change that never happened, so each device keeps its own.
  */
-const PUBLIC_URL_KEY = 'cloudmcp.connection.last-public-url' + (activeNode ? `:${activeNode}` : '');
+const PUBLIC_URL_KEY = acknowledgedUrlKey(activeNode);
+// Before addresses were kept per device, every device shared this key, so its value may belong to
+// any of them. Drop it rather than guess: the next copy or acknowledgement sets the new baseline.
+try { localStorage.removeItem('cloudmcp.connection.last-public-url'); } catch { /* Nothing to drop. */ }
 
 function readPublicUrl() {
   try { return localStorage.getItem(PUBLIC_URL_KEY); }

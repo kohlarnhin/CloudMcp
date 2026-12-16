@@ -3,7 +3,7 @@ import { homeDir, join } from '@tauri-apps/api/path';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { ChevronsUpDown, FolderOpen, KeyRound, Laptop, Loader2, Pencil, Plus, Server, ShieldQuestion, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { activeNode, desktop, native, switchNode } from '../lib/desktop';
+import { activeNode, desktop, forgetAcknowledgedUrl, native, switchNode } from '../lib/desktop';
 import Button from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
 import { Input } from './ui/input';
@@ -112,6 +112,7 @@ function NodesDialog({ nodes, setNodes, onClose }: { nodes: Node[]; setNodes: (n
     try {
       await native('node_remove', { id: node.id });
       setNodes(nodes.filter(n => n.id !== node.id));
+      forgetAcknowledgedUrl(node.id);
       if (activeNode === node.id) switchNode(null);
     } catch (error) {
       toast.error(message(error));
@@ -119,6 +120,11 @@ function NodesDialog({ nodes, setNodes, onClose }: { nodes: Node[]; setNodes: (n
   };
   const saved = (node: Node, result: Probe, isNew: boolean) => {
     setProbes(current => ({ ...current, [node.id]: result }));
+    // The same node now reaching another machine has another tunnel; renaming it does not.
+    const before = nodes.find(n => n.id === node.id);
+    if (before && (before.host !== node.host || before.port !== node.port || before.user !== node.user)) {
+      forgetAcknowledgedUrl(node.id);
+    }
     setNodes(isNew ? [...nodes, node] : nodes.map(n => n.id === node.id ? node : n));
     setForm(null);
     if (isNew && !result.version) void install(node);

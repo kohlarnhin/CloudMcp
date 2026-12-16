@@ -52,6 +52,19 @@ export function switchNode(id: string | null) {
   location.reload();
 }
 
+/**
+ * Where the status page keeps the public address the user last copied or acknowledged for a node
+ * (null for this Mac). Each node has its own tunnel, so each keeps its own.
+ */
+export function acknowledgedUrlKey(node: string | null) {
+  return `cloudmcp.connection.public-url:${node ?? 'local'}`;
+}
+
+/** Drops a node's acknowledged address, for a node removed or pointed at another machine. */
+export function forgetAcknowledgedUrl(node: string) {
+  try { localStorage.removeItem(acknowledgedUrlKey(node)); } catch { /* Nothing to forget. */ }
+}
+
 /** Commands that always run on this Mac: they manage the nodes themselves. */
 const LOCAL_COMMANDS = new Set(['node_list', 'node_save', 'node_remove', 'ssh_hosts', 'node_probe', 'node_install', 'node_install_key', 'ssh_key_read', 'node_call']);
 
