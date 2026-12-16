@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Ellipsis, KeyRound, Pencil, Plus, Share2, Trash2 } from 'lucide-react';
+import { Ellipsis, Info, KeyRound, TriangleAlert, Pencil, Plus, Share2, Trash2 } from 'lucide-react';
 import { DropdownMenu } from 'radix-ui';
 import { toast } from 'sonner';
 import type { SnapshotAction } from '../hooks/useSnapshot';
@@ -106,19 +106,19 @@ export function SharesPage({ data, action, onOpenDirectories }: {
         const state = shareState(share, data.settings.disk_mode);
         const grants = grantList(share, data.scopes);
         return <li key={share.id} className="share-row" data-share={share.id} data-share-state={state}>
-          <div className="directory-name">
-            <span className="h1-status-dot" data-tone={stateTone[state]} role="img" aria-label={shareStateLabels[state]} />
-            <span className="dash-truncate" title={share.name}>{share.name}</span>
+          <div className="share-who">
+            <div className="directory-name">
+              <span className="h1-status-dot" data-tone={stateTone[state]} role="img" aria-label={shareStateLabels[state]} />
+              <span className="dash-truncate" title={share.name}>{share.name}</span>
+            </div>
+            <div className="share-meta dash-truncate">
+              {state === 'active' ? '' : shareStateLabels[state] + ' · '}{share.expires_at ? `${dateTime(share.expires_at)} 到期` : '永不过期'}
+            </div>
           </div>
-          <div className="min-w-0 text-xs text-muted-foreground">
-            <div className="share-grants" title={grantSummary(share, data.scopes)}>
-              {grants.length ? grants.map(g => <span key={g.id} className="share-grant-chip">
-                <span className="dash-truncate">{g.name}</span><span className="shrink-0 text-foreground/80">{g.level}</span>
-              </span>) : <span>未开放目录</span>}
-            </div>
-            <div className="dash-truncate">
-              {shareStateLabels[state]} · {share.expires_at ? `${dateTime(share.expires_at)} 到期` : '永不过期'}
-            </div>
+          <div className="share-grants" title={grantSummary(share, data.scopes)}>
+            {grants.length ? grants.map(g => <span key={g.id} className="share-chip" data-level={g.risky ? 'risky' : g.write ? 'write' : 'read'}>
+              <span className="dash-truncate">{g.name}</span><em title={g.risky ? '可以删除文件、修改 .git' : undefined}>{g.risky && <TriangleAlert aria-hidden="true" />}{g.label}</em>
+            </span>) : <span className="share-meta">未开放目录</span>}
           </div>
           <div className="flex items-center gap-1">
             <CopyButton label="复制配置" disabled={state !== 'active' || !publicUrl}
@@ -133,8 +133,9 @@ export function SharesPage({ data, action, onOpenDirectories }: {
       {data.scopes.length ? create : <Button type="button" size="sm" variant="outline" onClick={onOpenDirectories}>去添加目录</Button>}
     </Empty>}
 
-    <p className="px-1 text-xs leading-relaxed text-muted-foreground">
-      分享只能浏览和读写你开放的目录，不能运行命令，也用不了 MCP 转发、Skill、Codex、Pi 和 Codex Portal。删除和修改 .git 需要在读写目录上勾选「允许危险操作」。
+    <p className="share-note">
+      <Info aria-hidden="true" />
+      <span>分享只能读写你开放的目录：不能运行命令，也用不了 MCP 转发、Skill、Codex、Pi 和 Portal。读写目录默认不能删除文件和改 .git。</span>
     </p>
 
     {(dialog?.kind === 'create' || dialog?.kind === 'edit') && <ShareDialog

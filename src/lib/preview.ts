@@ -20,6 +20,12 @@ const scopes: Scope[] = [
     path: '~/Projects/client-workspaces/platform/frontend/packages/shared-components/design-system',
     created_at: '2026-11-17T10:25:00+08:00',
   },
+  { id: 'apphub', name: 'apphub', path: '~/Software/apphub', created_at: 'Wed 2026-11-18 6:06 PM CST (UTC+08:00)' },
+  { id: 'pilot-admin', name: 'pilot-admin', path: '~/Software/pilot-admin', created_at: 'Wed 2026-11-18 6:06 PM CST (UTC+08:00)' },
+  { id: 'tedia-agent', name: 'tedia-agent', path: '~/Software/tedia-agent', created_at: 'Wed 2026-11-18 6:06 PM CST (UTC+08:00)' },
+  { id: 'codex-portal', name: 'codex-portal', path: '~/Software/codex-portal', created_at: 'Wed 2026-11-18 6:06 PM CST (UTC+08:00)' },
+  { id: 'pilot-app', name: 'pilot-app', path: '~/Software/pilot-app', created_at: 'Wed 2026-11-18 6:06 PM CST (UTC+08:00)' },
+  { id: 'partner-hub', name: 'partner-hub', path: '~/Software/partner-hub', created_at: 'Wed 2026-11-18 6:06 PM CST (UTC+08:00)' },
 ];
 
 function execution(
@@ -57,7 +63,7 @@ function execution(
 const [app, docs, design] = scopes;
 const shares: Share[] = [
   { id: 'share-wang', name: '小王的电脑', enabled: true, expires_at: null, expired: false, created_at: 'Mon 2026-12-07 10:00 AM CST (UTC+08:00)',
-    grants: [{ scope_id: app.id, level: 'write' }, { scope_id: docs.id, level: 'read' }] },
+    grants: [{ scope_id: app.id, level: 'write', risky: true }, { scope_id: docs.id, level: 'read' }] },
   { id: 'share-ci', name: '构建机', enabled: true, expires_at: '2026-12-17T02:00:00Z', expired: false, created_at: 'Tue 2026-12-08 9:00 AM CST (UTC+08:00)',
     grants: [{ scope_id: design.id, level: 'read' }] },
   { id: 'share-old', name: '临时协作', enabled: false, expires_at: null, expired: false, created_at: 'Tue 2026-12-01 9:00 AM CST (UTC+08:00)', grants: [] },

@@ -1,11 +1,11 @@
 import { useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { Loader2, Search, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { native } from '../lib/desktop';
 import { clientConfig } from '../lib/connection';
-import { expiresAt, expiryChoices, grantChoices, type ExpiryChoice, type GrantChoice } from '../lib/shares';
+import { expiresAt, expiryChoices, levelChoices, type ExpiryChoice, type GrantChoice } from '../lib/shares';
 import { shortPath } from '../lib/format';
-import type { Scope, Share } from '../types';
+import type { Scope, Share, ShareLevel } from '../types';
 import { CopyButton } from './CopyButton';
 import Button from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
@@ -32,7 +32,13 @@ export function ShareDialog({ share, scopes, publicUrl, diskMode, onSaved, onClo
     Object.fromEntries(scopes.map(scope => [scope.id, !!share?.grants.find(g => g.scope_id === scope.id)?.risky])));
   const [saving, setSaving] = useState(false);
   const [created, setCreated] = useState<Share | null>(null);
+  const [query, setQuery] = useState('');
   const expiries = share ? expiryChoices : expiryChoices.filter(c => c.value !== 'keep');
+  const picked = Object.values(grants).filter(level => level !== 'none').length;
+  // A filter only earns its place once the list no longer fits at a glance.
+  const searchable = scopes.length > 6;
+  const needle = query.trim().toLowerCase();
+  const visible = needle ? scopes.filter(s => (s.name + ' ' + s.path).toLowerCase().includes(needle)) : scopes;
 
   const save = async () => {
     setSaving(true);
@@ -85,46 +91,65 @@ export function ShareDialog({ share, scopes, publicUrl, diskMode, onSaved, onClo
     <DialogContent hideClose={saving} data-share-dialog={share ? 'edit' : 'create'} className="share-dialog sm:max-w-xl">
       <DialogHeader>
         <DialogTitle>{share ? '编辑分享' : '新建分享'}</DialogTitle>
-        <DialogDescription>对方用这个分享的令牌连接同一个地址，只能看到你开放的目录。</DialogDescription>
+        <DialogDescription>对方用这个分享的令牌连接同一个地址，只能看到你勾选的目录。</DialogDescription>
       </DialogHeader>
-      <form className="space-y-4" onSubmit={event => { event.preventDefault(); if (!saving) void save(); }}>
-        <div className="h1-group space-y-3 p-3">
-          <div className="space-y-2">
+      <form className="share-form" onSubmit={event => { event.preventDefault(); if (!saving) void save(); }}>
+        <div className="share-basics">
+          <div className="share-field">
             <Label htmlFor="share-name">名称</Label>
             <Input id="share-name" autoFocus required maxLength={40} placeholder="例如：小王的电脑" value={name} disabled={saving}
               onChange={event => setName(event.target.value)} />
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="share-field">
             <span id="share-expiry" className="text-sm font-medium">有效期</span>
-            <SegmentedControl labelledBy="share-expiry" value={expiry} disabled={saving}
+            <SegmentedControl labelledBy="share-expiry" value={expiry} disabled={saving} className="dash-segments"
               options={expiries.map(c => ({ value: c.value, label: c.label }))} onChange={setExpiry} />
           </div>
-          {share && <label className="flex items-center justify-between gap-3 text-sm font-medium">
-            启用
+          {share && <label className="share-enabled">
+            <span>启用<span className="share-hint">停用期间对方无法连接，令牌不变</span></span>
             <Switch checked={enabled} disabled={saving} onCheckedChange={setEnabled} aria-label="启用分享" />
           </label>}
         </div>
 
-        <section className="space-y-2" aria-labelledby="share-grants">
-          <h2 id="share-grants" className="px-1 text-sm font-medium">目录与权限</h2>
+        <section className="share-grants-section" aria-labelledby="share-grants">
+          <div className="share-grants-head">
+            <h2 id="share-grants" className="text-sm font-medium">开放的目录</h2>
+            <span className="share-hint" data-share-picked>{picked ? `已选 ${picked} 个` : '未选目录'}</span>
+            {searchable && <div className="share-search">
+              <Search aria-hidden="true" />
+              <input type="search" placeholder="筛选" aria-label="筛选目录" value={query} disabled={saving}
+                onChange={event => setQuery(event.target.value)} />
+            </div>}
+          </div>
           <ul className="h1-group share-grant-list">
-            {scopes.map(scope => <li key={scope.id} className="share-grant-row" data-share-grant={scope.id}>
-              <div className="min-w-0">
-                <div className="dash-truncate text-sm font-medium" title={scope.name}>{scope.name}</div>
-                <code className="dash-truncate block text-xs text-muted-foreground" title={scope.path}>{shortPath(scope.path)}</code>
-              </div>
-              <SegmentedControl label={`${scope.name} 的权限`} value={grants[scope.id]} disabled={saving}
-                options={grantChoices} onChange={level => setGrants(current => ({ ...current, [scope.id]: level }))} />
-              {grants[scope.id] === 'write' && <label className="share-grant-risky" data-share-risky={scope.id}>
-                <input type="checkbox" checked={risky[scope.id]} disabled={saving}
-                  onChange={event => setRisky(current => ({ ...current, [scope.id]: event.target.checked }))} />
-                <span>允许危险操作：删除文件和目录，修改 .git（其中的钩子会在你使用 Git 时运行）</span>
-              </label>}
-            </li>)}
+            {visible.map(scope => {
+              const level = grants[scope.id];
+              const on = level !== 'none';
+              return <li key={scope.id} className="share-grant-row" data-share-grant={scope.id} data-on={on || undefined}>
+                <label className="share-grant-pick">
+                  <input type="checkbox" className="size-4 shrink-0 accent-[hsl(var(--primary))]" checked={on} disabled={saving}
+                    onChange={event => setGrants(current => ({ ...current, [scope.id]: event.target.checked ? 'read' : 'none' }))} />
+                  <span className="min-w-0">
+                    <span className="dash-truncate block text-[13px] font-medium" title={scope.name}>{scope.name}</span>
+                    <code className="dash-truncate block text-[11.5px] text-muted-foreground" title={scope.path}>{shortPath(scope.path)}</code>
+                  </span>
+                </label>
+                {on && <SegmentedControl label={`${scope.name} 的权限`} value={level as ShareLevel} disabled={saving} className="dash-segments"
+                  options={levelChoices} onChange={next => setGrants(current => ({ ...current, [scope.id]: next }))} />}
+                {level === 'write' && <label className="share-grant-risky" data-share-risky={scope.id}
+                  title="删除文件和目录、修改 .git。.git 里的钩子会在你下次使用 Git 时运行。">
+                  <input type="checkbox" checked={risky[scope.id]} disabled={saving}
+                    onChange={event => setRisky(current => ({ ...current, [scope.id]: event.target.checked }))} />
+                  <TriangleAlert aria-hidden="true" />
+                  <span>允许删除和修改 .git</span>
+                </label>}
+              </li>;
+            })}
+            {!visible.length && <li className="share-grant-empty">没有匹配「{query.trim()}」的目录</li>}
           </ul>
         </section>
 
-        <div className="flex justify-end gap-2">
+        <div className="share-footer">
           <Button type="button" variant="outline" disabled={saving} onClick={onClose}>取消</Button>
           <Button type="submit" disabled={saving || !name.trim()}>{saving && <Loader2 className="animate-spin" />}{share ? '保存' : '创建分享'}</Button>
         </div>

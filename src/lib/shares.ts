@@ -13,6 +13,10 @@ export const grantChoices: Array<{ value: GrantChoice; label: string; title: str
   { value: 'write', label: '读写', title: '还可以新建、修改、重命名文件；删除需另外勾选' },
 ];
 
+/** The level of a directory already in the share. */
+export const levelChoices = grantChoices.filter(
+  (c): c is { value: ShareLevel; label: string; title: string } => c.value !== 'none');
+
 export type ShareState = 'active' | 'disabled' | 'expired' | 'paused';
 /** Disk mode pauses every share that would otherwise work. */
 export function shareState(share: Pick<Share, 'enabled' | 'expired'>, diskMode = false): ShareState {
@@ -33,7 +37,7 @@ export function grantList(share: Pick<Share, 'grants'>, scopes: Scope[]) {
     const grant = share.grants.find(g => g.scope_id === scope.id);
     if (!grant) return [];
     const risky = grant.level === 'write' && grant.risky;
-    return [{ id: scope.id, name: scope.name, level: levelLabels[grant.level] + (risky ? '·危险操作' : '') }];
+    return [{ id: scope.id, name: scope.name, level: levelLabels[grant.level] + (risky ? '·危险操作' : ''), label: levelLabels[grant.level], write: grant.level === 'write', risky }];
   });
 }
 
