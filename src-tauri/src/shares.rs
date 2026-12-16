@@ -5,6 +5,7 @@
 //! anything in a Git directory, whose hooks and config run when the owner next uses Git there.
 use crate::store::{err, now, AppResult, Scope, Store};
 use chrono::{DateTime, Utc};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Component, Path};
@@ -134,7 +135,10 @@ pub fn list(store: &Store) -> AppResult<Vec<Share>> {
         .query_row("SELECT value FROM settings WHERE key='shares'", [], |r| {
             r.get(0)
         })
-        .ok();
+        // Only a missing row means no shares: a failed read must not let the next save replace
+        // every share with the one being saved.
+        .optional()
+        .map_err(err)?;
     match raw {
         Some(raw) => {
             let mut shares: Vec<Share> = serde_json::from_str(&raw).map_err(err)?;
@@ -463,6 +467,33 @@ mod tests {
         let a = store.add_scope(&root.join("a"), Some("a")).unwrap().id;
         let b = store.add_scope(&root.join("b"), Some("b")).unwrap().id;
         (temp, store, a, b)
+    }
+
+    #[test]
+    fn a_failed_read_keeps_existing_shares() {
+        let (_t, store, a, _b) = setup();
+        let input = |name: &str| ShareInput {
+            id: None,
+            name: name.into(),
+            enabled: true,
+            expires_at: None,
+            grants: vec![Grant {
+                scope_id: a.clone(),
+                level: Level::Read,
+                risky: false,
+            }],
+        };
+        save(&store, input("alice")).unwrap();
+        let db = |sql: &str| store.db.lock().unwrap().execute_batch(sql).unwrap();
+        db("ALTER TABLE settings RENAME TO settings_away");
+        assert!(
+            list(&store).is_err(),
+            "a failed read is an error, not an empty list"
+        );
+        assert!(save(&store, input("bob")).is_err());
+        db("ALTER TABLE settings_away RENAME TO settings");
+        let names: Vec<_> = list(&store).unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["alice"]);
     }
 
     #[test]

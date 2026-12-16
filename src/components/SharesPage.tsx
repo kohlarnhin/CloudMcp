@@ -121,7 +121,7 @@ export function SharesPage({ data, action, onOpenDirectories }: {
             </div>
           </div>
           <div className="flex items-center gap-1">
-            <CopyButton label="复制配置" disabled={state !== 'active'}
+            <CopyButton label="复制配置" disabled={state !== 'active' || !publicUrl}
               resolve={async () => clientConfig(publicUrl, await native<string>('share_token', { id: share.id }), 'cloudmcp-' + share.name)} />
             <ShareMenu share={share} onChoose={kind => setDialog({ kind, share })} />
           </div>
