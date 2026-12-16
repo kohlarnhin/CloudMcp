@@ -723,12 +723,13 @@ button.status-tile:hover { border-color: rgba(0, 0, 0, .18); }
   cursor: pointer;
 }
 .share-grant-risky svg { width: 12px; height: 12px; flex: none; color: var(--h1-warning); }
-.share-grant-risky:has(input:checked) { color: var(--h1-error); }
+.share-grant-risky:has(input:checked) { color: #d70015; }
+.dark .share-grant-risky:has(input:checked) { color: #ff6961; }
 .share-grant-risky:has(input:checked) svg { color: var(--h1-error); }
 .share-grant-risky input { flex: none; margin: 0; accent-color: var(--h1-error); }
 .share-grant-empty { padding: 22px 12px; color: var(--h1-label); font-size: 12.5px; text-align: center; }
 .share-footer { display: flex; justify-content: flex-end; gap: 8px; }
 .share-dialog .segmented-control { background: transparent; box-shadow: inset 0 0 0 .5px var(--card-border); }
-.share-dialog .segmented-indicator { background: hsl(var(--foreground)); box-shadow: none; }
-.share-dialog .segmented-option[aria-checked="true"] { color: hsl(var(--background)); }
+.share-dialog .segmented-indicator { background: hsl(var(--foreground)); box-shadow: none; transition: none; }
+.share-dialog .segmented-control .segmented-option[aria-checked="true"] { color: hsl(var(--background)); }
 .share-dialog .h1-field { background: transparent; }
