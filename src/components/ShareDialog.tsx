@@ -88,7 +88,7 @@ export function ShareDialog({ share, scopes, publicUrl, diskMode, onSaved, onClo
   }
 
   return <Dialog open onOpenChange={open => { if (!open && !saving) onClose(); }}>
-    <DialogContent hideClose={saving} data-share-dialog={share ? 'edit' : 'create'} className="share-dialog flex flex-col sm:max-w-xl">
+    <DialogContent hideClose={saving} data-share-dialog={share ? 'edit' : 'create'} className="share-dialog flex flex-col bg-[var(--h1-workspace)] backdrop-blur-none sm:max-w-xl">
       <DialogHeader>
         <DialogTitle>{share ? '编辑分享' : '新建分享'}</DialogTitle>
         <DialogDescription>对方用这个分享的令牌连接同一个地址，只能看到你勾选的目录。</DialogDescription>
