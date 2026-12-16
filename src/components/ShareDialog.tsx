@@ -37,7 +37,7 @@ export function ShareDialog({ share, scopes, publicUrl, diskMode, onSaved, onClo
   const picked = Object.values(grants).filter(level => level !== 'none').length;
   // A filter only earns its place once the list no longer fits at a glance.
   const searchable = scopes.length > 6;
-  const needle = query.trim().toLowerCase();
+  const needle = searchable ? query.trim().toLowerCase() : '';
   const visible = needle ? scopes.filter(s => (s.name + ' ' + s.path).toLowerCase().includes(needle)) : scopes;
 
   const save = async () => {
@@ -88,7 +88,7 @@ export function ShareDialog({ share, scopes, publicUrl, diskMode, onSaved, onClo
   }
 
   return <Dialog open onOpenChange={open => { if (!open && !saving) onClose(); }}>
-    <DialogContent hideClose={saving} data-share-dialog={share ? 'edit' : 'create'} className="share-dialog sm:max-w-xl">
+    <DialogContent hideClose={saving} data-share-dialog={share ? 'edit' : 'create'} className="share-dialog flex flex-col sm:max-w-xl">
       <DialogHeader>
         <DialogTitle>{share ? '编辑分享' : '新建分享'}</DialogTitle>
         <DialogDescription>对方用这个分享的令牌连接同一个地址，只能看到你勾选的目录。</DialogDescription>
@@ -118,12 +118,13 @@ export function ShareDialog({ share, scopes, publicUrl, diskMode, onSaved, onClo
             {searchable && <div className="share-search">
               <Search aria-hidden="true" />
               <input type="search" placeholder="筛选" aria-label="筛选目录" value={query} disabled={saving}
-                onChange={event => setQuery(event.target.value)} />
+                onChange={event => setQuery(event.target.value)}
+                onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) event.preventDefault(); }} />
             </div>}
           </div>
           <ul className="h1-group share-grant-list">
             {visible.map(scope => {
-              const level = grants[scope.id];
+              const level = grants[scope.id] ?? 'none';
               const on = level !== 'none';
               return <li key={scope.id} className="share-grant-row" data-share-grant={scope.id} data-on={on || undefined}>
                 <label className="share-grant-pick">
@@ -138,10 +139,11 @@ export function ShareDialog({ share, scopes, publicUrl, diskMode, onSaved, onClo
                   options={levelChoices} onChange={next => setGrants(current => ({ ...current, [scope.id]: next }))} />}
                 {level === 'write' && <label className="share-grant-risky" data-share-risky={scope.id}
                   title="删除文件和目录、修改 .git。.git 里的钩子会在你下次使用 Git 时运行。">
-                  <input type="checkbox" checked={risky[scope.id]} disabled={saving}
+                  <input type="checkbox" checked={!!risky[scope.id]} disabled={saving} aria-describedby={`share-risky-${scope.id}`}
                     onChange={event => setRisky(current => ({ ...current, [scope.id]: event.target.checked }))} />
                   <TriangleAlert aria-hidden="true" />
                   <span>允许删除和修改 .git</span>
+                  <span id={`share-risky-${scope.id}`} className="sr-only">可以删除文件和目录、修改 .git；.git 里的钩子会在你下次使用 Git 时运行。</span>
                 </label>}
               </li>;
             })}

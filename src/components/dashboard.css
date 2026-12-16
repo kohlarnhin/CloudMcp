@@ -673,6 +673,9 @@ button.status-tile:hover { border-color: rgba(0, 0, 0, .18); }
 .share-chip[data-level="write"] em { color: var(--h1-working); }
 .share-chip[data-level="risky"] em { color: var(--h1-error); }
 .share-chip em svg { width: 11px; height: 11px; }
+.dark .share-chip em { background: rgba(255, 255, 255, .1); color: rgba(255, 255, 255, .78); }
+.dark .share-chip[data-level="write"] em { color: #6cb4ff; }
+.dark .share-chip[data-level="risky"] em { color: #ff8a80; }
 .share-note { display: flex; align-items: flex-start; gap: 8px; padding: 0 4px; color: var(--h1-label); font-size: 12px; line-height: 1.6; }
 .share-note svg { width: 14px; height: 14px; flex: none; margin-top: 2.5px; }
 .share-dialog { display: flex; max-height: calc(100dvh - 32px); flex-direction: column; overflow: hidden; }
