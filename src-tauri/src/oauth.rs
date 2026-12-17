@@ -46,6 +46,22 @@ const SCOPE: &str = "mcp";
 const AUTH_METHODS: [&str; 3] = ["none", "client_secret_post", "client_secret_basic"];
 
 pub fn init(db: &Connection) -> AppResult<()> {
+    // The first development build had no resource binding or grant types. Its tables only hold
+    // short-lived OAuth state, so they are dropped and every client authorizes again.
+    let has_tokens = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='oauth_tokens'")
+        .and_then(|mut q| q.exists([]))
+        .map_err(err)?;
+    let has_resource = db
+        .prepare("SELECT 1 FROM pragma_table_info('oauth_tokens') WHERE name='resource'")
+        .and_then(|mut q| q.exists([]))
+        .map_err(err)?;
+    if has_tokens && !has_resource {
+        db.execute_batch(
+            "DROP TABLE IF EXISTS oauth_clients; DROP TABLE IF EXISTS oauth_codes; DROP TABLE IF EXISTS oauth_tokens;",
+        )
+        .map_err(err)?;
+    }
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, secret_hash TEXT, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, auth_method TEXT NOT NULL, grant_types TEXT NOT NULL, created_at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, subject TEXT NOT NULL, fingerprint TEXT NOT NULL, resource TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL);
@@ -216,6 +232,13 @@ fn no_store(mut res: Response) -> Response {
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     res
 }
+fn unavailable(desc: &str) -> Response {
+    oauth_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        desc,
+    )
+}
 fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
     no_store(
         (
@@ -343,11 +366,15 @@ async fn register(State(store): State<Arc<Store>>, body: Bytes) -> Response {
     if grant_types
         .iter()
         .any(|g| !matches!(g.as_str(), "authorization_code" | "refresh_token"))
+        || !grant_types.iter().any(|g| g == "authorization_code")
     {
-        return bad("invalid_client_metadata", "unsupported grant_types");
+        return bad(
+            "invalid_client_metadata",
+            "grant_types must include authorization_code and may add refresh_token",
+        );
     }
     let response_types = reg.response_types.unwrap_or_else(|| vec!["code".into()]);
-    if response_types.iter().any(|r| r != "code") {
+    if response_types.is_empty() || response_types.iter().any(|r| r != "code") {
         return bad(
             "invalid_client_metadata",
             "only response_type code is supported",
@@ -389,7 +416,7 @@ async fn register(State(store): State<Arc<Store>>, body: Bytes) -> Response {
             }
         }
         if let Err(e) = db.execute(
-            "INSERT INTO oauth_clients VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO oauth_clients (client_id,secret_hash,name,redirect_uris,auth_method,grant_types,created_at) VALUES (?,?,?,?,?,?,?)",
             params![
                 client_id,
                 secret.as_deref().map(hash),
@@ -427,9 +454,10 @@ struct Client {
     redirect_uris: Vec<String>,
     grant_types: Vec<String>,
 }
-fn client(store: &Store, id: &str) -> Option<Client> {
+/// Ok(None) for an unknown client; Err only when the database cannot be read.
+fn client(store: &Store, id: &str) -> AppResult<Option<Client>> {
     if id.is_empty() {
-        return None;
+        return Ok(None);
     }
     let db = store.db.lock().unwrap();
     db.query_row(
@@ -446,8 +474,7 @@ fn client(store: &Store, id: &str) -> Option<Client> {
         },
     )
     .optional()
-    .ok()
-    .flatten()
+    .map_err(err)
 }
 
 /// The authorization request, from the query string (GET) or the consent form (POST, which
@@ -485,7 +512,9 @@ fn resource_ok(iss: &str, resource: &str) -> bool {
 }
 
 fn validate(store: &Store, iss: &str, p: &AuthParams) -> Result<(Client, String), Failure> {
-    let Some(client) = client(store, &p.client_id) else {
+    let client = client(store, &p.client_id)
+        .map_err(|_| Failure::Page("暂时无法读取授权数据，请稍后重试。".into()))?;
+    let Some(client) = client else {
         return Err(Failure::Page(
             "未知的客户端（client_id 无效或已失效），请回到客户端重新连接。".into(),
         ));
@@ -693,7 +722,7 @@ async fn authorize_submit(
         let db = store.db.lock().unwrap();
         let _ = db.execute("DELETE FROM oauth_codes WHERE expires_at <= ?", [now]);
         if let Err(e) = db.execute(
-            "INSERT INTO oauth_codes VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO oauth_codes (code_hash,client_id,redirect_uri,challenge,subject,fingerprint,resource,scope,expires_at) VALUES (?,?,?,?,?,?,?,?,?)",
             params![
                 hash(&code),
                 client.id,
@@ -753,7 +782,9 @@ fn token_client(
             f.get("client_secret").cloned(),
         ),
     };
-    let client = client(store, &id).ok_or_else(invalid)?;
+    let client = client(store, &id)
+        .map_err(|e| unavailable(&e))?
+        .ok_or_else(invalid)?;
     if let Some(expected) = &client.secret_hash {
         match secret {
             Some(s) if same(&hash(&s), expected) => {}
@@ -828,7 +859,7 @@ fn issue(
         .map_err(err)?;
     let insert = |token: &str, kind: &str, ttl: i64| {
         tx.execute(
-            "INSERT INTO oauth_tokens VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO oauth_tokens (token_hash,kind,client_id,subject,fingerprint,resource,scope,expires_at) VALUES (?,?,?,?,?,?,?,?)",
             params![
                 hash(token),
                 kind,
@@ -907,17 +938,27 @@ async fn token(
         "authorization_code" => {
             let code_hash = hash(field("code"));
             type Row = (String, String, String, String, String, String, i64);
-            let row: Option<Row> = store
+            let row = store
                 .db
                 .lock()
                 .unwrap()
                 .query_row(
                     "SELECT client_id,redirect_uri,challenge,subject,fingerprint,resource,expires_at FROM oauth_codes WHERE code_hash=?",
                     [&code_hash],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                    |r| Ok::<Row, _>((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
                 )
-                .optional()
-                .unwrap_or(None);
+                .optional();
+            let row = match row {
+                Ok(row) => row,
+                Err(e) => return unavailable(&err(e)),
+            };
+            if !client.grant_types.iter().any(|g| g == "authorization_code") {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "unauthorized_client",
+                    "this client did not register the authorization_code grant",
+                );
+            }
             let Some((
                 client_id,
                 redirect,
@@ -968,17 +1009,20 @@ async fn token(
             }
             let raw = field("refresh_token");
             let token_hash = hash(raw);
-            let row: Option<(String, String, String, i64)> = store
+            let row = store
                 .db
                 .lock()
                 .unwrap()
                 .query_row(
                     "SELECT subject,fingerprint,resource,expires_at FROM oauth_tokens WHERE token_hash=? AND kind='refresh' AND client_id=?",
                     params![token_hash, client.id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok::<(String, String, String, i64), _>((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
-                .optional()
-                .unwrap_or(None);
+                .optional();
+            let row = match row {
+                Ok(row) => row,
+                Err(e) => return unavailable(&err(e)),
+            };
             let Some((subject, fingerprint, issued_for, expires_at)) = row else {
                 return invalid_grant("refresh token is invalid or already used");
             };
@@ -1485,6 +1529,14 @@ mod tests {
         );
         let (status, _) = register_client(&e, json!({"redirect_uris":[]})).await;
         assert_eq!(status, 400);
+        for grants in [json!([]), json!(["refresh_token"])] {
+            let (status, body) =
+                register_client(&e, json!({"redirect_uris":[REDIRECT],"grant_types":grants})).await;
+            assert_eq!(
+                (status, body["error"].as_str()),
+                (400, Some("invalid_client_metadata"))
+            );
+        }
 
         // No auth method means client_secret_basic (RFC 7591), which gets a secret.
         let (status, body) = register_client(&e, json!({"redirect_uris":[REDIRECT]})).await;
@@ -1589,6 +1641,21 @@ mod tests {
         assert_eq!(mcp(e.port, &owner, TOOLS).await.0, 200);
         assert_eq!(mcp(e.port, &e.guest, TOOLS).await.0, 200);
         server::stop(&e.store);
+    }
+
+    #[test]
+    fn tables_from_the_first_build_are_replaced() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE oauth_tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, subject TEXT NOT NULL, fingerprint TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL); CREATE TABLE oauth_clients (client_id TEXT PRIMARY KEY, secret_hash TEXT, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, auth_method TEXT NOT NULL, created_at INTEGER NOT NULL);").unwrap();
+        init(&db).unwrap();
+        init(&db).unwrap();
+        db.execute("INSERT INTO oauth_clients (client_id,secret_hash,name,redirect_uris,auth_method,grant_types,created_at) VALUES ('c',NULL,'n','[]','none','[]',0)", []).unwrap();
+        db.execute("INSERT INTO oauth_tokens (token_hash,kind,client_id,subject,fingerprint,resource,scope,expires_at) VALUES ('h','access','c','owner','f','r','mcp',0)", []).unwrap();
+        init(&db).unwrap();
+        let kept: i64 = db
+            .query_row("SELECT COUNT(*) FROM oauth_tokens", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1, "current tables are left alone");
     }
 
     #[test]
