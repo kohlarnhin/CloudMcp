@@ -101,7 +101,7 @@ function NodesDialog({ nodes, setNodes, onClose }: { nodes: Node[]; setNodes: (n
     try {
       const updated = await native<Node>('node_install_key', { id: node.id });
       setNodes(nodes.map(n => n.id === node.id ? updated : n));
-      toast.success(`${node.name} 已改为密钥登录，密码已从钥匙串删除`);
+      toast.success(`${node.name} 已改为密钥登录，已删除保存的密码`);
     } catch (error) {
       toast.error(message(error));
     } finally {
@@ -278,7 +278,7 @@ function NodeForm({ initial, busy, setBusy, onSaved, onCancel }: {
       <textarea id="node-key" rows={4} value={form.key} disabled={locked} spellCheck={false} autoComplete="off"
         autoCapitalize="off" autoCorrect="off" data-node-key
         className="block w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 font-mono text-[11px] leading-snug shadow-xs outline-none placeholder:font-sans placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50"
-        placeholder={keyKept ? '已保存在钥匙串，粘贴或选择新私钥可替换' : '粘贴私钥内容（-----BEGIN OPENSSH PRIVATE KEY----- …）'}
+        placeholder={keyKept ? '已保存，粘贴或选择新私钥可替换' : '粘贴私钥内容（-----BEGIN OPENSSH PRIVATE KEY----- …）'}
         onChange={event => { set('key', event.target.value); setKeyFile(null); }} />
       <div className="flex items-center justify-between gap-2">
         <span className="min-w-0 dash-truncate text-xs text-muted-foreground select-text">
@@ -295,7 +295,7 @@ function NodeForm({ initial, busy, setBusy, onSaved, onCancel }: {
     </Field>}
     {direct && <Field id="node-secret" label={form.auth === 'password' ? '密码' : '私钥口令（没有可留空）'}>
       <Input id="node-secret" type="password" autoComplete="off" value={form.secret} disabled={locked}
-        placeholder={secretKept ? '已保存在钥匙串，留空则不变' : ''} onChange={event => set('secret', event.target.value)} />
+        placeholder={secretKept ? '已保存，留空则不变' : ''} onChange={event => set('secret', event.target.value)} />
     </Field>}
     <Field id="node-name" label="名称（可选）">
       <Input id="node-name" maxLength={40} value={form.name} disabled={locked} onChange={event => set('name', event.target.value)} />
@@ -311,8 +311,8 @@ function NodeForm({ initial, busy, setBusy, onSaved, onCancel }: {
     </div>}
     {tested && <p className="text-xs text-emerald-600 dark:text-emerald-400" data-node-tested>{tested}</p>}
     <p className="text-xs leading-relaxed text-muted-foreground">
-      {form.auth === 'password' ? '密码保存在 macOS 钥匙串。添加后可一键安装专用公钥，改为免密登录。'
-        : form.auth === 'key' ? '私钥和口令都保存在 macOS 钥匙串，之后不再依赖原文件。'
+      {form.auth === 'password' ? '密码只保存在本机 CloudMCP 数据目录（仅本人可读）。添加后可一键安装专用公钥，改为免密登录。'
+        : form.auth === 'key' ? '私钥和口令保存在本机 CloudMCP 数据目录（仅本人可读），之后不再依赖原文件。'
         : '使用 ~/.ssh/config、ssh-agent 和默认密钥登录。'}
       {!editing && ' 会自动下载与本机相同版本的 CloudMCP 和 cloudflared（缺哪个装哪个），并以 systemd 用户服务常驻。'}
     </p>

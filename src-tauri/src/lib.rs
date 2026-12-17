@@ -23,6 +23,8 @@ mod privacy;
 mod prompts;
 mod proxy;
 mod rt;
+#[cfg(feature = "desktop")]
+mod secrets;
 mod server;
 mod shares;
 mod shell;
@@ -77,6 +79,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let state = Store::open(app.path().app_data_dir()?).map_err(std::io::Error::other)?;
+            secrets::init(&state.dir);
             if state.config().auto_start {
                 tauri::async_runtime::spawn(auto_start(state.clone()));
             }

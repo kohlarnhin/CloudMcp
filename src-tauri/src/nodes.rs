@@ -17,9 +17,9 @@ pub enum Auth {
     /// Whatever `~/.ssh/config`, the agent and the default keys provide.
     #[default]
     Config,
-    /// A password, kept in the login keychain.
+    /// A password, kept in the app's SSH secret file (see `secrets.rs`).
     Password,
-    /// A private key, kept in the login keychain with its passphrase when it has one.
+    /// A private key, kept in the SSH secret file with its passphrase when it has one.
     Key,
 }
 
@@ -35,14 +35,15 @@ pub struct Node {
     pub user: Option<String>,
     #[serde(default)]
     pub auth: Auth,
-    /// The key file older versions signed in with. It is read into the keychain once it loads,
+    /// The key file older versions signed in with. It is read into the secret file once it loads,
     /// unless a user certificate sits next to it, which only the file keeps working with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_path: Option<String>,
-    /// Whether the keychain holds this node's password or key passphrase.
+    /// Whether the secret file (the login keychain up to 0.3.5) holds this node's password or key
+    /// passphrase. The name stays so saved nodes keep their meaning.
     #[serde(default)]
     pub has_secret: bool,
-    /// Whether the keychain holds this node's private key.
+    /// Whether the secret file (the login keychain up to 0.3.5) holds this node's private key.
     #[serde(default)]
     pub has_key: bool,
     /// The saved key's type and fingerprint (`ED25519 SHA256:…`), for the window to show.
@@ -51,7 +52,7 @@ pub struct Node {
 }
 
 /// A node as the window sends it: the connection plus, when the user entered them, the password or
-/// passphrase and the private key to keep in the keychain, and a host key fingerprint the user has
+/// passphrase and the private key to keep in the secret file, and a host key fingerprint the user has
 /// just approved.
 #[derive(Deserialize)]
 pub struct Target {
@@ -158,26 +159,17 @@ fn expand(path: &str) -> PathBuf {
     }
 }
 
-const KEYCHAIN: &str = "CloudMCP SSH";
-
+/// A saved secret; one still in the keychain from an older version moves to the file here.
 fn secret_get(id: &str) -> Option<String> {
-    security_framework::passwords::get_generic_password(KEYCHAIN, id)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
+    crate::secrets::global().ok()?.get(id)
 }
 fn secret_set(id: &str, secret: &str) -> AppResult<()> {
-    security_framework::passwords::set_generic_password(KEYCHAIN, id, secret.as_bytes())
-        .map_err(|e| format!("无法写入钥匙串：{e}"))
+    crate::secrets::global()?.set(id, secret)
 }
 fn secret_delete(id: &str) -> AppResult<()> {
-    match security_framework::passwords::delete_generic_password(KEYCHAIN, id) {
-        Ok(()) => Ok(()),
-        // errSecItemNotFound: nothing to delete.
-        Err(e) if e.code() == -25300 => Ok(()),
-        Err(e) => Err(format!("无法从钥匙串删除凭据：{e}")),
-    }
+    crate::secrets::global()?.delete(id)
 }
-/// The keychain account holding a node's private key; its password or passphrase sits under the
+/// The secret file account holding a node's private key; its password or passphrase sits under the
 /// node id itself.
 fn key_account(id: &str) -> String {
     format!("{id}#key")
@@ -206,7 +198,7 @@ fn key_cert(node: &Node) -> Option<PathBuf> {
     cert.is_file().then_some(cert)
 }
 
-/// The node's saved private key: the keychain copy, or for nodes from older versions the key file
+/// The node's saved private key: the secret file copy, or for nodes from older versions the key file
 /// they point at.
 fn stored_key(node: &Node) -> Option<String> {
     if node.has_key {
@@ -368,7 +360,7 @@ fn sweep(dir: &std::path::Path) {
 /// One SSH invocation for a node. The connection is shared between calls (ControlMaster), so a
 /// password or passphrase is only needed when it is first opened. SSH asks for those, and for an
 /// unknown host key, through this app running as its askpass helper (see [`askpass`]); the
-/// password itself goes from the keychain or the form to the helper's environment, never onto a
+/// password itself goes from the secret file or the form to the helper's environment, never onto a
 /// command line.
 struct Ssh<'a> {
     node: &'a Node,
@@ -668,7 +660,7 @@ async fn rpc(node: &Node, cmd: &str, args: Value) -> AppResult<Value> {
 /// can test a connection before saving it.
 fn resolve(store: &Store, target: &Target) -> AppResult<Node> {
     let mut node = tidy(target.node.clone())?;
-    // What the keychain holds comes from the saved node, never the window, and stays usable while
+    // What the secret file holds comes from the saved node, never the window, and stays usable while
     // the auth kind is unchanged.
     let saved = find(store, &node.id).ok().filter(|s| s.auth == node.auth);
     node.has_secret = saved.as_ref().is_some_and(|s| s.has_secret);
@@ -694,11 +686,29 @@ async fn form_key(node: &Node, target: &Target) -> AppResult<(String, bool, Stri
     Ok((key, encrypted, fingerprint))
 }
 
-/// Saved nodes. Nodes from older versions that point at a key file have it read into the
-/// keychain here, so they no longer depend on the file.
+/// Saved nodes. Secrets older versions kept in the login keychain move to the secret file here,
+/// so macOS asks for them one last time. Nodes from older versions that point at a key file have
+/// it read into the secret file, so they no longer depend on the file.
 #[tauri::command]
 pub async fn node_list(state: State<'_, Arc<Store>>) -> AppResult<Value> {
     let mut nodes = load(&state);
+    let accounts: Vec<String> = nodes
+        .iter()
+        .flat_map(|n| {
+            [
+                n.has_secret.then(|| n.id.clone()),
+                n.has_key.then(|| key_account(&n.id)),
+            ]
+        })
+        .flatten()
+        .collect();
+    // A keychain prompt blocks until the user answers it.
+    let _ = tokio::task::spawn_blocking(move || {
+        for account in accounts {
+            let _ = secret_get(&account);
+        }
+    })
+    .await;
     let mut changed = false;
     for node in nodes
         .iter_mut()
@@ -991,7 +1001,7 @@ fn new_key() -> AppResult<(String, String)> {
 
 /// Generates a key for the node, adds its public half to the node's `authorized_keys` over the
 /// current (password) connection, checks that it signs in, then switches the node to it (kept in
-/// the keychain) and forgets the password.
+/// the secret file) and forgets the password.
 #[tauri::command]
 pub async fn node_install_key(state: State<'_, Arc<Store>>, id: String) -> AppResult<Node> {
     let node = find(&state, &id)?;
