@@ -157,8 +157,12 @@ export function StatusPage({ data, busy, action, refresh, onOpenSettings, onOpen
         : <p className="settings-help">{data.server_running ? '连接隧道后显示' : '启动服务并连接隧道后显示'}</p>}
       <div className="status-card-foot">
         <p className="settings-help">把配置粘贴到 MCP 客户端即可连接。</p>
-        <CopyButton button className="h1-button-primary" label="复制配置与令牌" disabled={!publicUrl || !online}
-          resolve={async () => clientConfig(publicUrl, await native<string>('get_token'))} onCopied={rememberPublicUrl} />
+        <div className="flex shrink-0 items-center gap-2">
+          <CopyButton button label="只复制令牌"
+            resolve={() => native<string>('get_token')} />
+          <CopyButton button className="h1-button-primary" label="复制配置与令牌" disabled={!publicUrl || !online}
+            resolve={async () => clientConfig(publicUrl, await native<string>('get_token'))} onCopied={rememberPublicUrl} />
+        </div>
       </div>
     </section>
 
