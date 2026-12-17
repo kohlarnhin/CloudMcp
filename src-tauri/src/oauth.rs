@@ -47,27 +47,42 @@ const AUTH_METHODS: [&str; 3] = ["none", "client_secret_post", "client_secret_ba
 
 pub fn init(db: &Connection) -> AppResult<()> {
     // The first development build had no resource binding or grant types. Its tables only hold
-    // short-lived OAuth state, so they are dropped and every client authorizes again.
-    let has_tokens = db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='oauth_tokens'")
-        .and_then(|mut q| q.exists([]))
-        .map_err(err)?;
-    let has_resource = db
-        .prepare("SELECT 1 FROM pragma_table_info('oauth_tokens') WHERE name='resource'")
-        .and_then(|mut q| q.exists([]))
-        .map_err(err)?;
-    if has_tokens && !has_resource {
+    // short-lived OAuth state, so if any of them lacks a column they are all dropped and every
+    // client authorizes again. Checked and rebuilt in one write transaction.
+    let stale = |table: &str, column: &str| -> AppResult<bool> {
+        let exists = db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")
+            .and_then(|mut q| q.exists([table]))
+            .map_err(err)?;
+        let has = db
+            .prepare(&format!(
+                "SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1"
+            ))
+            .and_then(|mut q| q.exists([column]))
+            .map_err(err)?;
+        Ok(exists && !has)
+    };
+    db.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
+    let result = (|| {
+        if stale("oauth_clients", "grant_types")?
+            || stale("oauth_codes", "resource")?
+            || stale("oauth_tokens", "resource")?
+        {
+            db.execute_batch(
+                "DROP TABLE IF EXISTS oauth_clients; DROP TABLE IF EXISTS oauth_codes; DROP TABLE IF EXISTS oauth_tokens;",
+            )
+            .map_err(err)?;
+        }
         db.execute_batch(
-            "DROP TABLE IF EXISTS oauth_clients; DROP TABLE IF EXISTS oauth_codes; DROP TABLE IF EXISTS oauth_tokens;",
+            "CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, secret_hash TEXT, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, auth_method TEXT NOT NULL, grant_types TEXT NOT NULL, created_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, subject TEXT NOT NULL, fingerprint TEXT NOT NULL, resource TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS oauth_tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, subject TEXT NOT NULL, fingerprint TEXT NOT NULL, resource TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL);",
         )
-        .map_err(err)?;
-    }
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, secret_hash TEXT, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, auth_method TEXT NOT NULL, grant_types TEXT NOT NULL, created_at INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, subject TEXT NOT NULL, fingerprint TEXT NOT NULL, resource TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS oauth_tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, subject TEXT NOT NULL, fingerprint TEXT NOT NULL, resource TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL);",
-    )
-    .map_err(err)
+        .map_err(err)
+    })();
+    let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+    db.execute_batch(end).map_err(err)?;
+    result
 }
 
 fn unix() -> i64 {
@@ -497,6 +512,8 @@ struct AuthParams {
 enum Failure {
     /// The client or redirect URI cannot be trusted: show the error, never redirect.
     Page(String),
+    /// The database could not be read: a temporary failure, shown as 503.
+    Unavailable,
     /// Report the error to the client's redirect URI.
     Redirect(String, &'static str, &'static str),
 }
@@ -512,8 +529,7 @@ fn resource_ok(iss: &str, resource: &str) -> bool {
 }
 
 fn validate(store: &Store, iss: &str, p: &AuthParams) -> Result<(Client, String), Failure> {
-    let client = client(store, &p.client_id)
-        .map_err(|_| Failure::Page("暂时无法读取授权数据，请稍后重试。".into()))?;
+    let client = client(store, &p.client_id).map_err(|_| Failure::Unavailable)?;
     let Some(client) = client else {
         return Err(Failure::Page(
             "未知的客户端（client_id 无效或已失效），请回到客户端重新连接。".into(),
@@ -594,9 +610,18 @@ fn html(status: StatusCode, body: String) -> Response {
 
 const STYLE: &str = "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f5f5f7;color:#1d1d1f;font:15px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC','Helvetica Neue',sans-serif}main{width:min(420px,calc(100vw - 32px));background:#fff;border:1px solid #e5e5ea;border-radius:14px;padding:28px}h1{font-size:19px;margin:0 0 12px}p{margin:0 0 12px;color:#3a3a3c}.muted{color:#6e6e73;font-size:13px}code{font-family:ui-monospace,Menlo,monospace;font-size:13px;background:#f2f2f7;border-radius:4px;padding:1px 5px;word-break:break-all}label{display:block;font-weight:600;margin:16px 0 6px}input[type=password]{box-sizing:border-box;width:100%;padding:9px 11px;border:1px solid #d1d1d6;border-radius:8px;font:inherit}.error{color:#c9302c;background:#fff5f5;border:1px solid #f3c2c0;border-radius:8px;padding:8px 10px}.row{display:flex;gap:10px;margin-top:18px}button{flex:1;padding:9px;border-radius:8px;font:inherit;font-weight:600;cursor:pointer;border:1px solid #d1d1d6;background:#fff;color:#1d1d1f}button.primary{background:#1d1d1f;border-color:#1d1d1f;color:#fff}";
 
+fn unavailable_page() -> Response {
+    page(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "暂时无法读取或保存授权数据，请稍后重试。",
+    )
+}
 fn error_page(message: &str) -> Response {
+    page(StatusCode::BAD_REQUEST, message)
+}
+fn page(status: StatusCode, message: &str) -> Response {
     html(
-        StatusCode::BAD_REQUEST,
+        status,
         format!(
             "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>CloudMCP 授权</title><style>{STYLE}</style></head><body><main><h1>无法授权</h1><p class=\"error\">{}</p></main></body></html>",
             escape(message)
@@ -655,6 +680,7 @@ async fn authorize_page(State(store): State<Arc<Store>>, Query(p): Query<AuthPar
     match validate(&store, &iss, &p) {
         Ok((client, redirect)) => consent_page(&client, &redirect, &p, None),
         Err(Failure::Page(m)) => error_page(&m),
+        Err(Failure::Unavailable) => unavailable_page(),
         Err(Failure::Redirect(to, error, desc)) => redirect_with(
             &to,
             &[
@@ -680,6 +706,7 @@ async fn authorize_submit(
     let (client, redirect) = match validate(&store, &iss, &p) {
         Ok(v) => v,
         Err(Failure::Page(m)) => return error_page(&m),
+        Err(Failure::Unavailable) => return unavailable_page(),
         Err(Failure::Redirect(to, error, desc)) => {
             return redirect_with(
                 &to,
@@ -721,7 +748,7 @@ async fn authorize_submit(
     {
         let db = store.db.lock().unwrap();
         let _ = db.execute("DELETE FROM oauth_codes WHERE expires_at <= ?", [now]);
-        if let Err(e) = db.execute(
+        if db.execute(
             "INSERT INTO oauth_codes (code_hash,client_id,redirect_uri,challenge,subject,fingerprint,resource,scope,expires_at) VALUES (?,?,?,?,?,?,?,?,?)",
             params![
                 hash(&code),
@@ -734,8 +761,8 @@ async fn authorize_submit(
                 SCOPE,
                 now + CODE_TTL
             ],
-        ) {
-            return error_page(&format!("保存授权失败：{e}"));
+        ).is_err() {
+            return unavailable_page();
         }
     }
     store.audit(
@@ -1652,6 +1679,10 @@ mod tests {
         db.execute("INSERT INTO oauth_clients (client_id,secret_hash,name,redirect_uris,auth_method,grant_types,created_at) VALUES ('c',NULL,'n','[]','none','[]',0)", []).unwrap();
         db.execute("INSERT INTO oauth_tokens (token_hash,kind,client_id,subject,fingerprint,resource,scope,expires_at) VALUES ('h','access','c','owner','f','r','mcp',0)", []).unwrap();
         init(&db).unwrap();
+        let db2 = Connection::open_in_memory().unwrap();
+        db2.execute_batch("CREATE TABLE oauth_clients (client_id TEXT PRIMARY KEY, secret_hash TEXT, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, auth_method TEXT NOT NULL, created_at INTEGER NOT NULL);").unwrap();
+        init(&db2).unwrap();
+        db2.execute("INSERT INTO oauth_clients (client_id,secret_hash,name,redirect_uris,auth_method,grant_types,created_at) VALUES ('c',NULL,'n','[]','none','[]',0)", []).unwrap();
         let kept: i64 = db
             .query_row("SELECT COUNT(*) FROM oauth_tokens", [], |r| r.get(0))
             .unwrap();
