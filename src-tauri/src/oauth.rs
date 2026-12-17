@@ -41,13 +41,15 @@ const ACCESS_TTL: i64 = 3600;
 const REFRESH_TTL: i64 = 30 * 24 * 3600;
 /// Registration is open to anyone who can reach the address, so the client table is bounded.
 const MAX_CLIENTS: i64 = 200;
+/// The one scope there is: the MCP endpoint, at the access the approving token carries.
+const SCOPE: &str = "mcp";
 const AUTH_METHODS: [&str; 3] = ["none", "client_secret_post", "client_secret_basic"];
 
 pub fn init(db: &Connection) -> AppResult<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, secret_hash TEXT, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, auth_method TEXT NOT NULL, created_at INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, subject TEXT NOT NULL, fingerprint TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS oauth_tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, subject TEXT NOT NULL, fingerprint TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, secret_hash TEXT, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, auth_method TEXT NOT NULL, grant_types TEXT NOT NULL, created_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, subject TEXT NOT NULL, fingerprint TEXT NOT NULL, resource TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS oauth_tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, subject TEXT NOT NULL, fingerprint TEXT NOT NULL, resource TEXT NOT NULL, scope TEXT NOT NULL, expires_at INTEGER NOT NULL);",
     )
     .map_err(err)
 }
@@ -67,11 +69,21 @@ fn same(a: &str, b: &str) -> bool {
 
 /// The issuer: the origin of the configured public address, or None while there is none.
 pub fn issuer(store: &Store) -> Option<String> {
-    let url = Url::parse(store.config().public_url.trim()).ok()?;
-    if !matches!(url.scheme(), "https" | "http") || url.host_str().is_none() {
-        return None;
-    }
-    Some(url.origin().ascii_serialization())
+    issuer_of(&store.config().public_url)
+}
+/// HTTPS only; plain HTTP is accepted on the loopback address, for local testing.
+fn issuer_of(public_url: &str) -> Option<String> {
+    let url = Url::parse(public_url.trim()).ok()?;
+    let ok = match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => is_loopback(&url),
+        _ => false,
+    };
+    ok.then(|| url.origin().ascii_serialization())
+}
+/// The protected resource every grant is issued for: the MCP endpoint under the issuer.
+fn resource_of(iss: &str) -> String {
+    format!("{iss}/mcp")
 }
 /// Where a 401 from /mcp points clients to discover the authorization server.
 pub fn resource_metadata_url(store: &Store) -> Option<String> {
@@ -110,18 +122,21 @@ pub fn access(store: &Store, token: &str) -> Option<Access> {
     if token.is_empty() {
         return None;
     }
-    let row: Option<(String, String, i64)> = {
+    // A token is only good for the resource it was issued for: changing or clearing the public
+    // address ends every grant.
+    let resource = resource_of(&issuer(store)?);
+    let row: Option<(String, String, String, i64)> = {
         let db = store.db.lock().unwrap();
         db.query_row(
-            "SELECT subject,fingerprint,expires_at FROM oauth_tokens WHERE token_hash=? AND kind='access'",
+            "SELECT subject,fingerprint,resource,expires_at FROM oauth_tokens WHERE token_hash=? AND kind='access'",
             [hash(token)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .ok()?
     };
-    let (subject, fingerprint, expires_at) = row?;
-    if expires_at <= unix() {
+    let (subject, fingerprint, issued_for, expires_at) = row?;
+    if expires_at <= unix() || issued_for != resource {
         return None;
     }
     access_for(store, &subject, &fingerprint)
@@ -216,10 +231,10 @@ async fn protected_resource(State(store): State<Arc<Store>>) -> Response {
         return not_found();
     };
     Json(json!({
-        "resource": format!("{iss}/mcp"),
+        "resource": resource_of(&iss),
         "authorization_servers": [iss],
         "bearer_methods_supported": ["header"],
-        "scopes_supported": ["mcp"],
+        "scopes_supported": [SCOPE],
         "resource_name": "CloudMCP",
     }))
     .into_response()
@@ -241,7 +256,7 @@ async fn authorization_server(State(store): State<Arc<Store>>) -> Response {
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": AUTH_METHODS,
         "revocation_endpoint_auth_methods_supported": AUTH_METHODS,
-        "scopes_supported": ["mcp"],
+        "scopes_supported": [SCOPE],
         "authorization_response_iss_parameter_supported": true,
     }))
     .into_response()
@@ -362,9 +377,9 @@ async fn register(State(store): State<Arc<Store>>, body: Bytes) -> Response {
                 .unwrap_or(MAX_CLIENTS)
         };
         if count(&db) >= MAX_CLIENTS {
-            // Drop clients older than a day that hold no live token.
+            // Drop clients older than a day that hold no live token or pending code.
             let _ = db.execute(
-                "DELETE FROM oauth_clients WHERE created_at < ? AND client_id NOT IN (SELECT client_id FROM oauth_tokens WHERE expires_at > ?)",
+                "DELETE FROM oauth_clients WHERE created_at < ?1 AND client_id NOT IN (SELECT client_id FROM oauth_tokens WHERE expires_at > ?2) AND client_id NOT IN (SELECT client_id FROM oauth_codes WHERE expires_at > ?2)",
                 params![now - 86400, now],
             );
             if count(&db) >= MAX_CLIENTS {
@@ -374,13 +389,14 @@ async fn register(State(store): State<Arc<Store>>, body: Bytes) -> Response {
             }
         }
         if let Err(e) = db.execute(
-            "INSERT INTO oauth_clients VALUES (?,?,?,?,?,?)",
+            "INSERT INTO oauth_clients VALUES (?,?,?,?,?,?,?)",
             params![
                 client_id,
                 secret.as_deref().map(hash),
                 name,
                 serde_json::to_string(&reg.redirect_uris).unwrap_or_default(),
                 method,
+                serde_json::to_string(&grant_types).unwrap_or_default(),
                 now
             ],
         ) {
@@ -409,6 +425,7 @@ struct Client {
     secret_hash: Option<String>,
     name: String,
     redirect_uris: Vec<String>,
+    grant_types: Vec<String>,
 }
 fn client(store: &Store, id: &str) -> Option<Client> {
     if id.is_empty() {
@@ -416,7 +433,7 @@ fn client(store: &Store, id: &str) -> Option<Client> {
     }
     let db = store.db.lock().unwrap();
     db.query_row(
-        "SELECT client_id,secret_hash,name,redirect_uris FROM oauth_clients WHERE client_id=?",
+        "SELECT client_id,secret_hash,name,redirect_uris,grant_types FROM oauth_clients WHERE client_id=?",
         [id],
         |r| {
             Ok(Client {
@@ -424,6 +441,7 @@ fn client(store: &Store, id: &str) -> Option<Client> {
                 secret_hash: r.get(1)?,
                 name: r.get(2)?,
                 redirect_uris: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                grant_types: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
             })
         },
     )
@@ -463,7 +481,7 @@ fn pkce_value(s: &str) -> bool {
 }
 fn resource_ok(iss: &str, resource: &str) -> bool {
     let r = resource.trim_end_matches('/');
-    r == format!("{iss}/mcp") || r == iss
+    r == resource_of(iss) || r == iss
 }
 
 fn validate(store: &Store, iss: &str, p: &AuthParams) -> Result<(Client, String), Failure> {
@@ -675,7 +693,7 @@ async fn authorize_submit(
         let db = store.db.lock().unwrap();
         let _ = db.execute("DELETE FROM oauth_codes WHERE expires_at <= ?", [now]);
         if let Err(e) = db.execute(
-            "INSERT INTO oauth_codes VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO oauth_codes VALUES (?,?,?,?,?,?,?,?,?)",
             params![
                 hash(&code),
                 client.id,
@@ -683,7 +701,8 @@ async fn authorize_submit(
                 p.code_challenge,
                 subject,
                 fingerprint,
-                p.scope,
+                resource_of(&iss),
+                SCOPE,
                 now + CODE_TTL
             ],
         ) {
@@ -744,46 +763,107 @@ fn token_client(
     Ok(client)
 }
 
+/// What a token request spends: the authorization code, or a refresh token that rotates
+/// (public clients) or stays and gets a new expiry (confidential clients, which authenticate
+/// with their secret on every refresh).
+enum Spend {
+    Code(String),
+    Refresh(String),
+    KeepRefresh(String, String),
+}
+
+/// Spends the credential and issues the new tokens in one transaction, so a failed write never
+/// leaves a spent code without tokens, and of two racing requests only one wins. Ok(None) means
+/// the credential was already spent.
 fn issue(
     store: &Store,
-    client_id: &str,
+    client: &Client,
     subject: &str,
     fingerprint: &str,
-    scope: &str,
-) -> AppResult<Value> {
-    let access = new_token();
-    let refresh = new_token();
+    resource: &str,
+    spend: Spend,
+) -> AppResult<Option<Value>> {
     let now = unix();
-    let db = store.db.lock().unwrap();
-    let _ = db.execute("DELETE FROM oauth_tokens WHERE expires_at <= ?", [now]);
-    for (token, kind, ttl) in [
-        (&access, "access", ACCESS_TTL),
-        (&refresh, "refresh", REFRESH_TTL),
-    ] {
-        db.execute(
-            "INSERT INTO oauth_tokens VALUES (?,?,?,?,?,?,?)",
+    let mut db = store.db.lock().unwrap();
+    let tx = db.transaction().map_err(err)?;
+    let kept = match &spend {
+        Spend::Code(h) => {
+            if tx
+                .execute("DELETE FROM oauth_codes WHERE code_hash=?", [h])
+                .map_err(err)?
+                == 0
+            {
+                return Ok(None);
+            }
+            None
+        }
+        Spend::Refresh(h) => {
+            if tx
+                .execute(
+                    "DELETE FROM oauth_tokens WHERE token_hash=? AND kind='refresh'",
+                    [h],
+                )
+                .map_err(err)?
+                == 0
+            {
+                return Ok(None);
+            }
+            None
+        }
+        Spend::KeepRefresh(h, raw) => {
+            if tx
+                .execute(
+                    "UPDATE oauth_tokens SET expires_at=? WHERE token_hash=? AND kind='refresh'",
+                    params![now + REFRESH_TTL, h],
+                )
+                .map_err(err)?
+                == 0
+            {
+                return Ok(None);
+            }
+            Some(raw.clone())
+        }
+    };
+    tx.execute("DELETE FROM oauth_tokens WHERE expires_at <= ?", [now])
+        .map_err(err)?;
+    let insert = |token: &str, kind: &str, ttl: i64| {
+        tx.execute(
+            "INSERT INTO oauth_tokens VALUES (?,?,?,?,?,?,?,?)",
             params![
                 hash(token),
                 kind,
-                client_id,
+                client.id,
                 subject,
                 fingerprint,
-                scope,
+                resource,
+                SCOPE,
                 now + ttl
             ],
         )
-        .map_err(err)?;
-    }
+        .map_err(err)
+    };
+    let access = new_token();
+    insert(&access, "access", ACCESS_TTL)?;
+    let refresh = match kept {
+        Some(raw) => Some(raw),
+        None if client.grant_types.iter().any(|g| g == "refresh_token") => {
+            let refresh = new_token();
+            insert(&refresh, "refresh", REFRESH_TTL)?;
+            Some(refresh)
+        }
+        None => None,
+    };
+    tx.commit().map_err(err)?;
     let mut out = json!({
         "access_token": access,
         "token_type": "Bearer",
         "expires_in": ACCESS_TTL,
-        "refresh_token": refresh,
+        "scope": SCOPE,
     });
-    if !scope.is_empty() {
-        out["scope"] = Value::from(scope);
+    if let Some(refresh) = refresh {
+        out["refresh_token"] = Value::from(refresh);
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 async fn token(
@@ -791,9 +871,10 @@ async fn token(
     headers: HeaderMap,
     form: Result<Form<HashMap<String, String>>, FormRejection>,
 ) -> Response {
-    if issuer(&store).is_none() {
+    let Some(iss) = issuer(&store) else {
         return not_found();
-    }
+    };
+    let resource = resource_of(&iss);
     let Ok(Form(f)) = form else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -807,6 +888,13 @@ async fn token(
     };
     let field = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
     let grant_type = field("grant_type");
+    if !field("resource").is_empty() && !resource_ok(&iss, field("resource")) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_target",
+            "unknown resource",
+        );
+    }
     let invalid_grant = |desc: &str| {
         store.audit(
             "oauth.token",
@@ -815,62 +903,94 @@ async fn token(
         );
         oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", desc)
     };
-    type Row = (String, String, String, i64);
-    let (subject, fingerprint, scope) = match grant_type {
+    let (subject, fingerprint, spend) = match grant_type {
         "authorization_code" => {
-            let row: Option<(String, String, String, Row)> = {
-                let db = store.db.lock().unwrap();
-                // Deleting first makes the code single use even when two exchanges race.
-                db.query_row(
-                    "DELETE FROM oauth_codes WHERE code_hash=? RETURNING client_id,redirect_uri,challenge,subject,fingerprint,scope,expires_at",
-                    [hash(field("code"))],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, (r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))),
+            let code_hash = hash(field("code"));
+            type Row = (String, String, String, String, String, String, i64);
+            let row: Option<Row> = store
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT client_id,redirect_uri,challenge,subject,fingerprint,resource,expires_at FROM oauth_codes WHERE code_hash=?",
+                    [&code_hash],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
                 )
                 .optional()
-                .unwrap_or(None)
-            };
-            let Some((client_id, redirect, challenge, (subject, fingerprint, scope, expires_at))) =
-                row
+                .unwrap_or(None);
+            let Some((
+                client_id,
+                redirect,
+                challenge,
+                subject,
+                fingerprint,
+                issued_for,
+                expires_at,
+            )) = row
             else {
                 return invalid_grant("authorization code is invalid or already used");
             };
-            if expires_at <= unix() || client_id != client.id {
-                return invalid_grant("authorization code is invalid or expired");
-            }
-            let given = field("redirect_uri");
-            if !given.is_empty() && given != redirect {
-                return invalid_grant("redirect_uri does not match");
-            }
             let verifier = field("code_verifier");
-            if !pkce_value(verifier)
-                || !same(
-                    &URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
-                    &challenge,
-                )
-            {
-                return invalid_grant("PKCE verification failed");
+            let given = field("redirect_uri");
+            let problem =
+                if expires_at <= unix() || client_id != client.id || issued_for != resource {
+                    Some("authorization code is invalid or expired")
+                } else if !given.is_empty() && given != redirect {
+                    Some("redirect_uri does not match")
+                } else if !pkce_value(verifier)
+                    || !same(
+                        &URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
+                        &challenge,
+                    )
+                {
+                    Some("PKCE verification failed")
+                } else {
+                    None
+                };
+            if let Some(problem) = problem {
+                // A failed exchange spends the code too.
+                let _ = store
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute("DELETE FROM oauth_codes WHERE code_hash=?", [&code_hash]);
+                return invalid_grant(problem);
             }
-            (subject, fingerprint, scope)
+            (subject, fingerprint, Spend::Code(code_hash))
         }
         "refresh_token" => {
-            let row: Option<Row> = {
-                let db = store.db.lock().unwrap();
-                // Refresh tokens rotate: the old one is spent here.
-                db.query_row(
-                    "DELETE FROM oauth_tokens WHERE token_hash=? AND kind='refresh' AND client_id=? RETURNING subject,fingerprint,scope,expires_at",
-                    params![hash(field("refresh_token")), client.id],
+            if !client.grant_types.iter().any(|g| g == "refresh_token") {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "unauthorized_client",
+                    "this client did not register the refresh_token grant",
+                );
+            }
+            let raw = field("refresh_token");
+            let token_hash = hash(raw);
+            let row: Option<(String, String, String, i64)> = store
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT subject,fingerprint,resource,expires_at FROM oauth_tokens WHERE token_hash=? AND kind='refresh' AND client_id=?",
+                    params![token_hash, client.id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
-                .unwrap_or(None)
-            };
-            let Some((subject, fingerprint, scope, expires_at)) = row else {
+                .unwrap_or(None);
+            let Some((subject, fingerprint, issued_for, expires_at)) = row else {
                 return invalid_grant("refresh token is invalid or already used");
             };
-            if expires_at <= unix() {
-                return invalid_grant("refresh token expired");
+            if expires_at <= unix() || issued_for != resource {
+                return invalid_grant("refresh token expired or issued for another address");
             }
-            (subject, fingerprint, scope)
+            let spend = if client.secret_hash.is_some() {
+                Spend::KeepRefresh(token_hash, raw.to_owned())
+            } else {
+                Spend::Refresh(token_hash)
+            };
+            (subject, fingerprint, spend)
         }
         _ => {
             return oauth_error(
@@ -883,8 +1003,8 @@ async fn token(
     if access_for(&store, &subject, &fingerprint).is_none() {
         return invalid_grant("the CloudMCP token this grant was approved with is no longer valid");
     }
-    match issue(&store, &client.id, &subject, &fingerprint, &scope) {
-        Ok(out) => {
+    match issue(&store, &client, &subject, &fingerprint, &resource, spend) {
+        Ok(Some(out)) => {
             store.audit(
                 "oauth.token",
                 &format!("{grant_type} {}", client.name),
@@ -892,11 +1012,17 @@ async fn token(
             );
             no_store(Json(out).into_response())
         }
-        Err(e) => oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &e),
+        Ok(None) => invalid_grant("the grant was already used"),
+        Err(e) => oauth_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            &e,
+        ),
     }
 }
 
-/// RFC 7009: revokes an access or refresh token of the calling client; unknown tokens are fine.
+/// RFC 7009: revokes an access or refresh token of the calling client; unknown tokens are fine,
+/// but a failed delete is reported so the client retries.
 async fn revoke(
     State(store): State<Arc<Store>>,
     headers: HeaderMap,
@@ -917,19 +1043,23 @@ async fn revoke(
         Err(res) => return res,
     };
     let token = f.get("token").map(String::as_str).unwrap_or("");
-    let removed = store
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "DELETE FROM oauth_tokens WHERE token_hash=? AND client_id=?",
-            params![hash(token), client.id],
-        )
-        .unwrap_or(0);
-    if removed > 0 {
-        store.audit("oauth.revoke", &client.name, true);
+    let removed = store.db.lock().unwrap().execute(
+        "DELETE FROM oauth_tokens WHERE token_hash=? AND client_id=?",
+        params![hash(token), client.id],
+    );
+    match removed {
+        Ok(n) => {
+            if n > 0 {
+                store.audit("oauth.revoke", &client.name, true);
+            }
+            no_store(StatusCode::OK.into_response())
+        }
+        Err(e) => oauth_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            &err(e),
+        ),
     }
-    no_store(StatusCode::OK.into_response())
 }
 
 #[cfg(test)]
@@ -1167,14 +1297,18 @@ mod tests {
             assert_eq!(meta["token_endpoint"], format!("{}/oauth/token", e.base));
             assert_eq!(meta["code_challenge_methods_supported"], json!(["S256"]));
         }
+        let metadata = format!("{}/.well-known/oauth-protected-resource", e.base);
         let (status, _, www) = mcp(e.port, "wrong", TOOLS).await;
         assert_eq!(status, 401);
         assert_eq!(
             www.unwrap(),
-            format!(
-                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
-                e.base
-            )
+            format!("Bearer resource_metadata=\"{metadata}\", error=\"invalid_token\"")
+        );
+        let (status, _, www) = mcp(e.port, "", TOOLS).await;
+        assert_eq!(status, 401);
+        assert_eq!(
+            www.unwrap(),
+            format!("Bearer resource_metadata=\"{metadata}\"")
         );
 
         // Registration and consent page.
@@ -1285,6 +1419,16 @@ mod tests {
         assert_eq!(mcp(e.port, &access2, TOOLS).await.0, 200);
         assert_eq!(refresh(&e, &client_id, &refresh_token).await.0, 400);
 
+        // Tokens are bound to the public address: clearing it ends them, restoring it brings
+        // back only what was issued for that address.
+        let public = e.store.config().public_url;
+        e.store.settings.lock().unwrap().public_url = String::new();
+        assert_eq!(mcp(e.port, &access2, TOOLS).await.0, 401);
+        e.store.settings.lock().unwrap().public_url = "https://other.example".into();
+        assert_eq!(mcp(e.port, &access2, TOOLS).await.0, 401);
+        e.store.settings.lock().unwrap().public_url = public;
+        assert_eq!(mcp(e.port, &access2, TOOLS).await.0, 200);
+
         // Rotating the owner token ends every owner grant.
         let new_owner = e.store.rotate_token().unwrap();
         assert_eq!(mcp(e.port, &access2, TOOLS).await.0, 401);
@@ -1375,6 +1519,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
+        let tokens: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+        let kept = tokens["refresh_token"].as_str().unwrap().to_owned();
+        // A confidential client keeps its refresh token (it authenticates on every refresh).
+        for _ in 0..2 {
+            let r = post_form(
+                &format!("{}/oauth/token", e.base),
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", &kept),
+                    ("client_id", &id),
+                    ("client_secret", &secret),
+                ],
+            )
+            .await;
+            assert_eq!(r.status(), 200);
+            let renewed: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+            assert_eq!(renewed["refresh_token"], kept.as_str());
+            assert_eq!(
+                mcp(e.port, renewed["access_token"].as_str().unwrap(), TOOLS)
+                    .await
+                    .0,
+                200
+            );
+        }
+
+        // A client that registered only authorization_code gets no refresh token.
+        let (_, body) = register_client(
+            &e,
+            json!({"redirect_uris":[REDIRECT],"token_endpoint_auth_method":"none","grant_types":["authorization_code"]}),
+        )
+        .await;
+        let id = body["client_id"].as_str().unwrap().to_owned();
+        let code = approve(&e, &id, &owner).await.unwrap();
+        let (status, tokens) = exchange(&e, &id, &code, VERIFIER).await;
+        assert_eq!(status, 200);
+        assert!(tokens.get("refresh_token").is_none(), "{tokens}");
         server::stop(&e.store);
     }
 
@@ -1409,6 +1589,24 @@ mod tests {
         assert_eq!(mcp(e.port, &owner, TOOLS).await.0, 200);
         assert_eq!(mcp(e.port, &e.guest, TOOLS).await.0, 200);
         server::stop(&e.store);
+    }
+
+    #[test]
+    fn issuer_is_the_https_origin_of_the_public_url() {
+        assert_eq!(
+            issuer_of("https://mcp.example.com/mcp/").as_deref(),
+            Some("https://mcp.example.com")
+        );
+        assert_eq!(
+            issuer_of("https://mcp.example.com:8443").as_deref(),
+            Some("https://mcp.example.com:8443")
+        );
+        assert_eq!(
+            issuer_of("http://127.0.0.1:8787/mcp").as_deref(),
+            Some("http://127.0.0.1:8787")
+        );
+        assert_eq!(issuer_of("http://mcp.example.com"), None);
+        assert_eq!(issuer_of(""), None);
     }
 
     #[test]

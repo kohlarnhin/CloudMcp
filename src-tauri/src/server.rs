@@ -51,8 +51,17 @@ async fn authenticate(State(store): State<Arc<Store>>, req: Request<Body>, next:
     } else {
         let mut res = (StatusCode::UNAUTHORIZED, "Invalid bearer token").into_response();
         // RFC 9728: point OAuth clients at the protected resource metadata.
+        // A token that was sent but failed is invalid_token (RFC 6750 §3.1), so a client
+        // can tell it must refresh or authorize again.
         if let Some(url) = crate::oauth::resource_metadata_url(&store) {
-            if let Ok(v) = HeaderValue::from_str(&format!("Bearer resource_metadata=\"{url}\"")) {
+            let error = if token.is_empty() {
+                ""
+            } else {
+                ", error=\"invalid_token\""
+            };
+            if let Ok(v) =
+                HeaderValue::from_str(&format!("Bearer resource_metadata=\"{url}\"{error}"))
+            {
                 res.headers_mut().insert(header::WWW_AUTHENTICATE, v);
             }
         }
