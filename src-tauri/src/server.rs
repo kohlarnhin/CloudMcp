@@ -6,7 +6,7 @@ use crate::{
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     Router,
@@ -41,12 +41,22 @@ async fn authenticate(State(store): State<Arc<Store>>, req: Request<Body>, next:
         .and_then(|h| h.strip_prefix("Bearer "))
         .unwrap_or("")
         .to_owned();
+    // Static tokens first, unchanged; an OAuth access token is only looked up after them.
     let access = if bool::from(token.as_bytes().ct_eq(expected.as_bytes())) {
         Access::Owner
     } else if let Some(share) = shares::by_token(&store, &token) {
         Access::Share(share)
+    } else if let Some(access) = crate::oauth::access(&store, &token) {
+        access
     } else {
-        return (StatusCode::UNAUTHORIZED, "Invalid bearer token").into_response();
+        let mut res = (StatusCode::UNAUTHORIZED, "Invalid bearer token").into_response();
+        // RFC 9728: point OAuth clients at the protected resource metadata.
+        if let Some(url) = crate::oauth::resource_metadata_url(&store) {
+            if let Ok(v) = HeaderValue::from_str(&format!("Bearer resource_metadata=\"{url}\"")) {
+                res.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+            }
+        }
+        return res;
     };
     ACCESS.scope(access, next.run(req)).await
 }
@@ -78,9 +88,12 @@ pub async fn start(store: Arc<Store>) -> AppResult<()> {
         Arc::new(LocalSessionManager::default()),
         config,
     );
+    // The OAuth endpoints are public (the consent page is opened in a browser), so they are
+    // merged after the authentication layer and never pass through it.
     let router = Router::new()
         .nest_service("/mcp", service)
-        .layer(middleware::from_fn_with_state(store.clone(), authenticate));
+        .layer(middleware::from_fn_with_state(store.clone(), authenticate))
+        .merge(crate::oauth::router(store.clone()));
     {
         let mut live = store.live.lock().unwrap();
         live.server = Some(cancel.clone());

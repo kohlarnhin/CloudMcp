@@ -203,6 +203,7 @@ impl Store {
             .map_err(err)?;
         db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS scopes (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, time TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, success INTEGER NOT NULL);").map_err(err)?;
         crate::executions::init(&db)?;
+        crate::oauth::init(&db)?;
         let mut settings: Settings = db
             .query_row("SELECT value FROM settings WHERE key='settings'", [], |r| {
                 r.get::<_, String>(0)

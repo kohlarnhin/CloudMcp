@@ -15,6 +15,7 @@ mod landlock;
 mod mcp;
 #[cfg(feature = "desktop")]
 mod nodes;
+mod oauth;
 #[cfg(feature = "desktop")]
 mod permissions;
 mod portal;
