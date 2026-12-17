@@ -755,14 +755,20 @@ pub async fn node_save(state: State<'_, Arc<Store>>, node: Target) -> AppResult<
     if saved.auth == Auth::Key {
         let (key, encrypted, fingerprint) = form_key(&saved, &node).await?;
         let passphrase = node.secret.as_deref().filter(|s| !s.is_empty());
+        let account = key_account(&saved.id);
+        // A new key and its passphrase are written together, so a failure cannot pair one with
+        // the other's old value.
+        let mut writes = vec![(account.as_str(), key.as_str())];
         if let (Some(passphrase), true) = (passphrase, encrypted) {
-            secret_set(&saved.id, passphrase)?;
+            writes.push((saved.id.as_str(), passphrase));
+        }
+        crate::secrets::global()?.set_many(&writes)?;
+        if passphrase.is_some() && encrypted {
             saved.has_secret = true;
         } else if !encrypted {
             stale.push(saved.id.clone());
             saved.has_secret = false;
         }
-        secret_set(&key_account(&saved.id), &key)?;
         saved.has_key = true;
         saved.key_fingerprint = Some(fingerprint);
         saved.key_path = None;

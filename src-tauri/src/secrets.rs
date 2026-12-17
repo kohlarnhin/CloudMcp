@@ -8,20 +8,24 @@
 //! from the keychain.
 use crate::store::{err, AppResult};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
 pub const FILE: &str = "ssh-secrets.json";
+/// Held with `flock` around every read-modify-write, so two instances sharing the data directory
+/// never overwrite each other's changes.
+const LOCK: &str = ".ssh-secrets.lock";
 
 /// Where older versions kept a secret.
 pub trait Legacy: Send + Sync {
     fn get(&self, account: &str) -> Option<String>;
-    /// Removes the old copy; failures are ignored, since the file already holds it.
-    fn delete(&self, account: &str);
+    /// Removes the old copy; a missing one is not an error.
+    fn delete(&self, account: &str) -> AppResult<()>;
 }
 
 /// The login keychain service versions up to 0.3.5 used.
@@ -38,8 +42,13 @@ impl Legacy for Keychain {
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
     }
-    fn delete(&self, account: &str) {
-        let _ = security_framework::passwords::delete_generic_password(KEYCHAIN, account);
+    fn delete(&self, account: &str) -> AppResult<()> {
+        match security_framework::passwords::delete_generic_password(KEYCHAIN, account) {
+            Ok(()) => Ok(()),
+            // errSecItemNotFound: nothing to delete.
+            Err(e) if e.code() == -25300 => Ok(()),
+            Err(e) => Err(format!("无法从钥匙串删除旧凭据：{e}")),
+        }
     }
 }
 
@@ -51,7 +60,9 @@ impl Legacy for NoLegacy {
     fn get(&self, _: &str) -> Option<String> {
         None
     }
-    fn delete(&self, _: &str) {}
+    fn delete(&self, _: &str) -> AppResult<()> {
+        Ok(())
+    }
 }
 
 pub struct Secrets {
@@ -61,7 +72,13 @@ pub struct Secrets {
     /// Accounts already looked up in the legacy store this run, so a declined keychain prompt is
     /// not shown again until the next launch.
     tried: Mutex<HashSet<String>>,
+    /// Secrets read from the legacy store that could not be written to the file yet. They stay
+    /// usable, and each later read tries to write them again.
+    pending: Mutex<HashMap<String, String>>,
 }
+
+/// The exclusive `flock` on the lock file, released when dropped.
+struct FileLock(#[allow(dead_code)] fs::File);
 
 impl Secrets {
     pub fn new(dir: &Path, legacy: Box<dyn Legacy>) -> Self {
@@ -70,7 +87,37 @@ impl Secrets {
             lock: Mutex::new(()),
             legacy,
             tried: Mutex::new(HashSet::new()),
+            pending: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+
+    fn file_lock(&self) -> AppResult<FileLock> {
+        use std::os::fd::AsRawFd;
+        let dir = self.dir();
+        // The store opens the data directory as 0700; one made here for the file gets the same.
+        if !dir.exists() {
+            fs::create_dir_all(dir).map_err(err)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(err)?;
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join(LOCK))
+            .map_err(|e| format!("无法锁定 SSH 凭据文件：{e}"))?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "无法锁定 SSH 凭据文件：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(FileLock(file))
     }
 
     fn read(&self) -> AppResult<BTreeMap<String, String>> {
@@ -83,16 +130,19 @@ impl Secrets {
     }
 
     /// Replaces the file atomically: a 0600 temporary file next to it, synced, then renamed over.
-    fn write(&self, secrets: &BTreeMap<String, String>) -> AppResult<()> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let dir = self.path.parent().ok_or("SSH 凭据文件路径无效")?;
-        // The store opens the data directory as 0700; one made here for the file gets the same.
-        if !dir.exists() {
-            fs::create_dir_all(dir).map_err(err)?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(err)?;
+    /// Called with the file lock held, so temporary files an interrupted write left behind can go.
+    fn write(&self, _lock: &FileLock, secrets: &BTreeMap<String, String>) -> AppResult<()> {
+        let dir = self.dir();
+        let prefix = format!(".{FILE}.");
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
         }
         let text = serde_json::to_vec_pretty(secrets).map_err(err)?;
-        let temp = dir.join(format!(".{FILE}.{}", uuid::Uuid::new_v4()));
+        let temp = dir.join(format!("{prefix}{}", uuid::Uuid::new_v4()));
         let result = (|| {
             let mut file = fs::OpenOptions::new()
                 .write(true)
@@ -101,55 +151,96 @@ impl Secrets {
                 .open(&temp)?;
             file.write_all(&text)?;
             file.sync_all()?;
-            fs::rename(&temp, &self.path)?;
-            // The rename is durable only once the directory entry is.
-            fs::File::open(dir)?.sync_all()
+            fs::rename(&temp, &self.path)
         })();
-        if result.is_err() {
+        if let Err(e) = result {
             let _ = fs::remove_file(&temp);
+            return Err(format!("无法写入 SSH 凭据文件：{e}"));
         }
-        result.map_err(|e| format!("无法写入 SSH 凭据文件：{e}"))
+        // The new file is in place; syncing the directory entry only makes the rename durable
+        // sooner, so a failure here is not reported as a failed write.
+        if let Ok(dir) = fs::File::open(dir) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
+    /// Writes a secret read from the legacy store to the file, and only then removes the old
+    /// copy. Kept in memory when the file cannot take it yet.
+    fn persist(&self, account: &str, secret: &str) {
+        let saved = self.file_lock().and_then(|lock| {
+            let mut secrets = self.read()?;
+            if !secrets.contains_key(account) {
+                secrets.insert(account.to_owned(), secret.to_owned());
+                self.write(&lock, &secrets)?;
+            }
+            Ok(())
+        });
+        let mut pending = self.pending.lock().unwrap();
+        if saved.is_ok() {
+            pending.remove(account);
+            // Left behind if the keychain refuses; the file copy is the one used from now on.
+            let _ = self.legacy.delete(account);
+        } else {
+            pending.insert(account.to_owned(), secret.to_owned());
+        }
     }
 
     pub fn get(&self, account: &str) -> Option<String> {
         let _guard = self.lock.lock().unwrap();
-        // An unreadable file is never rewritten here, so the secrets it holds are not lost.
-        let mut secrets = self.read().ok()?;
-        if let Some(secret) = secrets.get(account) {
-            return Some(secret.clone());
+        if let Some(secret) = self.read().ok()?.remove(account) {
+            return Some(secret);
+        }
+        let pending = self.pending.lock().unwrap().get(account).cloned();
+        if let Some(secret) = pending {
+            self.persist(account, &secret);
+            return Some(secret);
         }
         if !self.tried.lock().unwrap().insert(account.to_owned()) {
             return None;
         }
         let secret = self.legacy.get(account)?;
-        secrets.insert(account.to_owned(), secret.clone());
-        // The old copy goes only once the file holds the secret.
-        if self.write(&secrets).is_ok() {
-            self.legacy.delete(account);
-        }
+        self.persist(account, &secret);
         Some(secret)
     }
 
     pub fn set(&self, account: &str, secret: &str) -> AppResult<()> {
+        self.set_many(&[(account, secret)])
+    }
+
+    /// Writes several secrets in one replacement of the file, so either all or none are saved.
+    pub fn set_many(&self, items: &[(&str, &str)]) -> AppResult<()> {
         let _guard = self.lock.lock().unwrap();
+        let lock = self.file_lock()?;
         let mut secrets = self.read()?;
-        if secrets.get(account).map(String::as_str) == Some(secret) {
-            return Ok(());
+        let before = secrets.clone();
+        for (account, secret) in items {
+            secrets.insert((*account).to_owned(), (*secret).to_owned());
         }
-        secrets.insert(account.to_owned(), secret.to_owned());
-        self.write(&secrets)
+        if secrets != before {
+            self.write(&lock, &secrets)?;
+        }
+        let mut pending = self.pending.lock().unwrap();
+        for (account, _) in items {
+            pending.remove(*account);
+        }
+        Ok(())
     }
 
     pub fn delete(&self, account: &str) -> AppResult<()> {
         let _guard = self.lock.lock().unwrap();
+        let lock = self.file_lock()?;
         let mut secrets = self.read()?;
-        if secrets.remove(account).is_some() {
-            self.write(&secrets)
-        } else {
-            // A secret never moved over may still sit in the old store.
-            self.legacy.delete(account);
-            Ok(())
+        let in_file = secrets.remove(account).is_some();
+        if in_file {
+            self.write(&lock, &secrets)?;
         }
+        let pending = self.pending.lock().unwrap().remove(account).is_some();
+        if !in_file || pending {
+            // A secret never moved over may still sit in the old store.
+            self.legacy.delete(account)?;
+        }
+        Ok(())
     }
 }
 
@@ -183,8 +274,9 @@ mod tests {
             self.reads.lock().unwrap().push(account.to_owned());
             self.items.lock().unwrap().get(account).cloned()
         }
-        fn delete(&self, account: &str) {
+        fn delete(&self, account: &str) -> AppResult<()> {
             self.items.lock().unwrap().remove(account);
+            Ok(())
         }
     }
 
@@ -209,11 +301,12 @@ mod tests {
             again.get("node#key").as_deref(),
             Some("-----BEGIN KEY-----\n")
         );
-        let names: Vec<_> = fs::read_dir(&dir)
+        let mut names: Vec<_> = fs::read_dir(&dir)
             .unwrap()
-            .map(|e| e.unwrap().file_name())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, vec![std::ffi::OsString::from(FILE)]);
+        names.sort();
+        assert_eq!(names, vec![LOCK.to_owned(), FILE.to_owned()]);
         again.set("node", "new").unwrap();
         assert_eq!(again.get("node").as_deref(), Some("new"));
         assert_eq!(mode(&dir.join(FILE)), 0o600);
@@ -282,12 +375,56 @@ mod tests {
             .insert("node".into(), "pw".into());
         let store = Secrets::new(dir.path(), Box::new(fake.clone()));
         assert_eq!(store.get("node").as_deref(), Some("pw"));
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(!dir.path().join(FILE).exists());
+        // Still usable from memory, and the keychain copy stays.
+        assert_eq!(store.get("node").as_deref(), Some("pw"));
         assert_eq!(
             fake.items.lock().unwrap().get("node").map(String::as_str),
             Some("pw")
         );
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!dir.path().join(FILE).exists());
+        // Once the directory is writable, the next read finishes the move.
+        assert_eq!(store.get("node").as_deref(), Some("pw"));
+        assert!(fake.items.lock().unwrap().is_empty());
+        assert_eq!(fake.reads.lock().unwrap().len(), 1);
+        let fresh = Secrets::new(dir.path(), Box::new(NoLegacy));
+        assert_eq!(fresh.get("node").as_deref(), Some("pw"));
+    }
+
+    #[test]
+    fn set_many_writes_together_and_clears_stale_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join(format!(".{FILE}.leftover"));
+        fs::write(&stale, "{}").unwrap();
+        let store = Secrets::new(dir.path(), Box::new(NoLegacy));
+        store
+            .set_many(&[("node", "pass"), ("node#key", "key")])
+            .unwrap();
+        assert!(!stale.exists());
+        assert_eq!(store.get("node").as_deref(), Some("pass"));
+        assert_eq!(store.get("node#key").as_deref(), Some("key"));
+    }
+
+    #[test]
+    fn instances_sharing_a_directory_keep_each_others_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let path = dir.path().to_owned();
+                std::thread::spawn(move || {
+                    // Separate instances, as two app processes would have.
+                    let store = Secrets::new(&path, Box::new(NoLegacy));
+                    for i in 0..25 {
+                        store.set(&format!("{t}-{i}"), "x").unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let store = Secrets::new(dir.path(), Box::new(NoLegacy));
+        assert_eq!(store.read().unwrap().len(), 100);
     }
 
     #[test]

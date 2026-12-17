@@ -311,8 +311,8 @@ function NodeForm({ initial, busy, setBusy, onSaved, onCancel }: {
     </div>}
     {tested && <p className="text-xs text-emerald-600 dark:text-emerald-400" data-node-tested>{tested}</p>}
     <p className="text-xs leading-relaxed text-muted-foreground">
-      {form.auth === 'password' ? '密码只保存在本机 CloudMCP 数据目录（仅本人可读）。添加后可一键安装专用公钥，改为免密登录。'
-        : form.auth === 'key' ? '私钥和口令保存在本机 CloudMCP 数据目录（仅本人可读），之后不再依赖原文件。'
+      {form.auth === 'password' ? '密码保存在本机 CloudMCP 数据目录（权限 600，与 ~/.ssh 相同）。添加后可一键安装专用公钥，改为免密登录。'
+        : form.auth === 'key' ? '私钥和口令保存在本机 CloudMCP 数据目录（权限 600，与 ~/.ssh 相同），之后不再依赖原文件。'
         : '使用 ~/.ssh/config、ssh-agent 和默认密钥登录。'}
       {!editing && ' 会自动下载与本机相同版本的 CloudMCP 和 cloudflared（缺哪个装哪个），并以 systemd 用户服务常驻。'}
     </p>
