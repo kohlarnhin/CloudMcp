@@ -156,7 +156,7 @@ export function StatusPage({ data, busy, action, refresh, onOpenSettings, onOpen
       {publicAddress ? <code className="status-address" data-public-address>{publicAddress}</code>
         : <p className="settings-help">{data.server_running ? '连接隧道后显示' : '启动服务并连接隧道后显示'}</p>}
       <div className="status-card-foot">
-        <p className="settings-help">把配置粘贴到 Hark 等 MCP 客户端即可连接。</p>
+        <p className="settings-help">把配置粘贴到 MCP 客户端即可连接。</p>
         <CopyButton button className="h1-button-primary" label="复制配置与令牌" disabled={!publicUrl || !online}
           resolve={async () => clientConfig(publicUrl, await native<string>('get_token'))} onCopied={rememberPublicUrl} />
       </div>
@@ -164,7 +164,7 @@ export function StatusPage({ data, busy, action, refresh, onOpenSettings, onOpen
 
     {addressChanged && <div className="status-reminder" data-address-reminder>
       <TriangleAlert size={16} aria-hidden="true" />
-      <p role="status">记得在 Hark 里更新连接地址</p>
+      <p role="status">记得在 MCP 客户端里更新连接地址</p>
       <button type="button" className="h1-button" onClick={rememberPublicUrl}>已更新</button>
     </div>}
 

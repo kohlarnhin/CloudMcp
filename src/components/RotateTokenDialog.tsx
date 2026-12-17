@@ -11,7 +11,7 @@ export function RotateTokenDialog({ onClose }: { onClose: () => void }) {
     setRotating(true);
     try {
       await native('rotate_token');
-      toast.success('访问令牌已更新，请同步 Hark 的连接配置');
+      toast.success('访问令牌已更新，请同步 MCP 客户端的连接配置');
       onClose();
     } catch (error) {
       toast.error(String(error));

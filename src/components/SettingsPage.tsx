@@ -134,7 +134,7 @@ export function SettingsPage({ data, refresh, appearance }: {
         <div className="h1-list-row settings-token">
           <div className="min-w-0">
             <p className="text-sm font-medium">访问令牌</p>
-            <p className="settings-help">轮换后需要同步更新 Hark 的连接配置。</p>
+            <p className="settings-help">轮换后需要同步更新 MCP 客户端的连接配置。</p>
           </div>
           <div className="settings-token-actions">
             <span className="settings-token-mask" role="img" aria-label="访问令牌已隐藏">
