@@ -398,7 +398,7 @@ export function McpPage() {
         : <ul className="item-grid" aria-label="MCP 服务器">
           {servers.map(server => {
             const target = targetOf(server);
-            const toolNames = tools[server.name];
+            const toolNames = Object.hasOwn(tools, server.name) ? tools[server.name] : undefined;
             return <li key={server.name} className="item-card" data-proxy-server={server.name} data-enabled={server.enabled}>
               <div className="item-card-head">
                 <span className="h1-status-dot" data-tone={server.connected ? 'running' : undefined}
@@ -409,10 +409,11 @@ export function McpPage() {
               <div className="item-card-tags">
                 <span className="dash-kind">{server.transport === 'stdio' ? 'stdio' : 'HTTP'}</span>
                 {server.source && <span className="dash-kind">{server.source}</span>}
-                {toolNames && <span className="dash-kind" title={toolNames.join('、')}>{toolNames.length} 个工具</span>}
+                {toolNames && <span className="dash-kind">{toolNames.length} 个工具</span>}
               </div>
               <code className="item-card-code dash-truncate" title={target}>{target}</code>
               {server.description && <p className="item-card-desc" title={server.description}>{server.description}</p>}
+              {toolNames && toolNames.length > 0 && <p className="item-card-desc" data-tools>工具：{toolNames.join('、')}</p>}
               <div className="item-card-foot">
                 <button type="button" className="h1-tag" disabled={testing === server.name} onClick={() => { void test(server); }} data-proxy-test>
                   {testing === server.name ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <RefreshCw size={12} aria-hidden="true" />}测试

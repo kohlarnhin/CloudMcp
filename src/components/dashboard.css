@@ -471,19 +471,7 @@
 .settings-manual > .h1-list-row { border-top: .5px solid var(--h1-line); }
 .settings-manual + .h1-list-row { border-top: .5px solid var(--h1-line); }
 
-.proxy-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  min-height: 60px;
-  padding: 10px 12px 10px 15px;
-}
-.proxy-row + .proxy-row { border-top: .5px solid var(--h1-line); }
-.proxy-row-main { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 3px; }
 .proxy-row-target { color: hsl(var(--muted-foreground)); font-size: 11.5px; }
-.proxy-row-actions { display: flex; flex: none; align-items: center; gap: 4px; }
-.proxy-row-actions .h1-switch { margin-left: 6px; }
 
 /* MCP 新增 / 导入对话框（参照 Codex Portal）：纯色白底、标签在上、发丝分隔线，中间滚动，长命令与路径省略。 */
 .h1-dialog.proxy-dialog {
@@ -550,13 +538,6 @@
 .proxy-source-count { font: 11px var(--font-code); opacity: .7; }
 
 /* Skill 与提示词 */
-.skill-description {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow-wrap: anywhere;
-}
 .prompt-card { display: flex; min-width: 0; flex-direction: column; gap: 12px; padding: 16px; }
 .prompt-card-head { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .prompt-card-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
@@ -750,7 +731,7 @@ button.status-tile:hover { border-color: rgba(0, 0, 0, .18); }
   border-radius: 14px;
   background-color: var(--card);
 }
-.item-card[data-enabled="false"] > :not(.item-card-head),
+.item-card[data-enabled="false"] > :not(.item-card-head, .item-card-foot),
 .item-card[data-enabled="false"] .item-card-title,
 .item-card[data-enabled="false"] .h1-status-dot { opacity: .55; }
 .item-card-head { display: flex; min-height: 30px; align-items: center; gap: 9px; }

@@ -146,7 +146,7 @@ export function DirectoriesPage({ data, action, onAdd }: { data: Snapshot; actio
             <div className="item-card-head">
               <WorkspaceAvatar name={scope.name} className="[--workspace-avatar-size:30px] rounded-[9px] text-[13px]" />
               <span className="item-card-title dash-truncate" title={scope.name}>{scope.name}</span>
-              {active > 0 && <span className="h1-status-dot" data-tone="working" role="img" aria-label="有任务运行中" />}
+              {active > 0 && <span className="h1-status-dot" data-tone="working" aria-hidden="true" />}
             </div>
             <code className="item-card-code dash-truncate" title={scope.path}>{shortPath(scope.path)}</code>
             <div className="item-card-foot">
