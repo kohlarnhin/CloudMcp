@@ -165,9 +165,12 @@ pub struct CommandArgs {
     pub request_id: Option<String>,
     /// Actual process limit, 1–86400 seconds; defaults to the local setting.
     pub timeout_seconds: Option<u64>,
-    /// How long this HTTP call waits, 0–10 seconds. The process continues afterwards.
+    /// How long this HTTP call waits, 0–50 seconds. The process continues afterwards.
     pub wait_seconds: Option<u64>,
 }
+/// Longest a start call waits for its run before it answers. Below the tunnel's
+/// per-request timeout, and the same as execution_wait's limit.
+pub const START_WAIT_MAX: u64 = 50;
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct CodexArgs {
     pub workspace: String,
@@ -733,7 +736,7 @@ async fn launch(
         let target = audit_target(&store, &record, &scope.name);
         store.audit("execution.start", &target, true);
     }
-    let deadline = Instant::now() + Duration::from_secs(wait.min(10));
+    let deadline = Instant::now() + Duration::from_secs(wait.min(START_WAIT_MAX));
     loop {
         let current = reconcile(&store, load(&store, &record.run_id)?)?;
         if !current.status.active() || Instant::now() >= deadline {

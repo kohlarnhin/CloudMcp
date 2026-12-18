@@ -139,7 +139,8 @@ OAuth 的授权码、访问令牌、刷新令牌和客户端密钥只保存 SHA-
 | `fs_read` | 分页读取文本，单次最多 32 KiB；传 `line` 按行读取并带行号，否则按字节 offset 分页 |
 | `fs_image` | 返回 PNG / JPEG / WebP 图片内容，最多 2 MiB |
 | `fs_search` | 字面文本搜索，最多 80 个命中，并限制扫描规模 |
-| `fs_edit` | 原子替换已有 UTF-8 文本文件中的精确字符串，默认要求唯一匹配，修改已有文件时优先使用 |
+| `fs_edit` | 原子替换已有 UTF-8 文本文件中的精确字符串，默认要求唯一匹配，修改已有文件时优先使用；`edits` 可一次改同一文件多处 |
+| `fs_batch` | 一次请求最多 20 个文件工具调用（读、列、搜、写、改、mutate），连续的只读调用并行执行，结果按原顺序返回 |
 | `fs_write` | 原子创建或替换文本文件，单次最多 1 MiB |
 | `fs_mutate` | mkdir / rename / remove，递归操作需显式指定 |
 | `command_exec` | 自动记录并后台执行目录内的命令，短暂等待后返回执行编号、状态与有限输出 |
@@ -161,13 +162,17 @@ OAuth 的授权码、访问令牌、刷新令牌和客户端密钥只保存 SHA-
 
 `command_exec` 对 macOS 当前选用的 Apple 开发工具目录入口及其 `usr` 子目录提供只读访问，供系统 Git 加载运行依赖。由于命令的 `HOME` 是项目目录，可在仓库级 Git 配置中设置提交作者。
 
-实际执行时限默认 3,600 秒，本机设置或单次 `timeout_seconds` 可设为 1–86,400 秒。`wait_seconds` 仅控制当前 MCP 请求等待多久（默认 1 秒，最多 10 秒），之后返回 `run_id`；需要等待长时间执行时，用 `execution_wait`（`timeout_seconds` 默认 30、最多 50 秒），执行一离开 starting / running 状态就返回，并附带 `finished` 和 `waited_seconds`。`timeout_seconds` 是轮询预算，耗尽后不再发起新查询，但最后一次查询可能略超时；`finished` 只在确认的终态为 true，`unknown` 也会立即返回但为 false，需先核实进程；后台执行不依赖 HTTP 连接或远端 Agent 额度。执行结束会停止受管子进程组，超时或停止不回滚已有文件改动。非 macOS 平台的普通命令工具暂不支持。
+实际执行时限默认 3,600 秒，本机设置或单次 `timeout_seconds` 可设为 1–86,400 秒。`wait_seconds` 仅控制当前 MCP 请求等待多久（默认 1 秒，最多 50 秒），之后返回 `run_id`；需要等待长时间执行时，用 `execution_wait`（`timeout_seconds` 默认 30、最多 50 秒），执行一离开 starting / running 状态就返回，并附带 `finished` 和 `waited_seconds`。`timeout_seconds` 是轮询预算，耗尽后不再发起新查询，但最后一次查询可能略超时；`finished` 只在确认的终态为 true，`unknown` 也会立即返回但为 false，需先核实进程；后台执行不依赖 HTTP 连接或远端 Agent 额度。执行结束会停止受管子进程组，超时或停止不回滚已有文件改动。非 macOS 平台的普通命令工具暂不支持。
 
 `fs_search` 跳过依赖和构建目录、符号链接、二进制和大文件；需要更多结果时缩小子目录范围。图片按需读取，不将完整目录或全部日志自动返回远端。
 
 `fs_read` 有两种模式。行模式传 `line`（从 1 开始）和可选 `limit`（默认 400 行，最多 2000 行），返回 `cat -n` 风格的带行号文本，以及 `start_line`、`end_line`、`next_line`；文件不超过 8 MiB 时附带 `total_lines`；本页返回的行中有 CRLF 结尾时附带 `line_ending: "crlf"`。单行超过 2000 字符会截断并标注，`truncated` 只表示是否还有下一页；整段在 32 KiB 内按整行结束。行模式对返回的字符拒绝非法 UTF-8（被截断舍弃的部分不校验）。行号只用于定位，`fs_edit` 的 `old_string` 不要包含行号前缀。不传 `line` 时保持字节模式，用 `offset` / `max_bytes` 分页；`line` 与 `offset` 不能同时传。
 
 `fs_edit` 支持已存在且不含 NUL 的 UTF-8 普通文件，按原样匹配 `old_string`，保留空白和换行差异。默认要求只匹配一处，设置 `replace_all=true` 可替换全部匹配。修改前后均最多 1 MiB，写回时保留文件权限。返回替换次数 `replacements`、写入字节数 `written_bytes` 和首处匹配的行号 `first_line`（从 1 开始）。
+
+同一文件要改多处时，改传 `edits`（最多 50 项 `{old_string, new_string, replace_all}`，不与 `old_string`/`new_string` 同传）。各项按顺序作用于上一项改完的文本，全部匹配成功才写回一次；任一项失败时报错指明第几处，文件保持不变。返回每项的 `replacements` 与 `first_line`，以及 `written_bytes`。
+
+`fs_batch` 的 `calls` 为 `[{tool, arguments}]`，`arguments` 与单独调用该工具时相同。调用保持列出的顺序：连续的 `fs_read` / `fs_list` / `fs_search` 同时执行，`fs_write` / `fs_edit` / `fs_mutate` 各自在原位置单独执行，因此排在修改之后的读取能看到修改。每个调用照常做权限检查和审计，单个失败不影响其余调用；返回同序的 `{tool, ok, result}` 或 `{tool, ok: false, error}`，以及失败数 `failed`。只读工具带 MCP `readOnlyHint` 注解。
 
 ## 路径隐私与认证
 

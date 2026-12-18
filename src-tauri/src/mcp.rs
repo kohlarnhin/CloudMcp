@@ -283,10 +283,40 @@ struct EditArgs {
     #[serde(alias = "scope_id")]
     workspace: String,
     path: String,
+    /// One replacement: the exact text to replace. Omit when edits is set.
+    old_string: Option<String>,
+    /// One replacement: the text to put in its place. Omit when edits is set.
+    new_string: Option<String>,
+    replace_all: Option<bool>,
+    /// Several replacements in this file, applied in order; the file is written once, only
+    /// when every one matches. Use instead of old_string/new_string.
+    edits: Option<Vec<EditItem>>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct EditItem {
     old_string: String,
     new_string: String,
     replace_all: Option<bool>,
 }
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BatchCall {
+    /// fs_read, fs_list, fs_search, fs_write, fs_edit or fs_mutate.
+    tool: String,
+    /// The tool's own arguments, exactly as it takes them on its own.
+    #[serde(default)]
+    arguments: serde_json::Map<String, Value>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BatchArgs {
+    /// Up to 20 calls, in order.
+    calls: Vec<BatchCall>,
+}
+/// Most calls one fs_batch may carry.
+const MAX_BATCH: usize = 20;
+/// Batched tools that only read; consecutive ones run at the same time.
+const BATCH_READS: [&str; 3] = ["fs_read", "fs_list", "fs_search"];
+/// Batched tools that change files; each runs alone, in its listed position.
+const BATCH_WRITES: [&str; 3] = ["fs_write", "fs_edit", "fs_mutate"];
 #[derive(Deserialize, schemars::JsonSchema)]
 struct MutateArgs {
     #[serde(alias = "scope_id")]
@@ -327,7 +357,7 @@ struct SearchArgs {
     query: String,
 }
 const SHARE_WORKSPACE_LIST: &str = "List the directories this share may use, each with its permissions: read; write, create and rename; delete and git (changing .git directories) only where listed. Use a directory's name as workspace for the file tools. This connection cannot run commands.";
-const COMMAND_EXEC_DIRECT: &str = "Start a durably recorded shell command in an authorized directory, identified by workspace name. Codex is not the default delegate, so this is the build and delivery tool: the macOS sandbox keeps writes to authorized directories, toolchain caches and temp directories, while HOME is the user's real home with Git/SSH config, Rust (cargo, rustup), Node (pnpm, npm, yarn, bun) and Xcode command line tools available. Execution timeout defaults to the local setting (1 hour), up to 86400 seconds. wait_seconds only controls this response (0–10 seconds); a running process continues independently of HTTP and remote-agent disconnection; use execution_wait for long builds and tests. Reuse request_id on retries. Returns run_id, status and bounded output.";
+const COMMAND_EXEC_DIRECT: &str = "Start a durably recorded shell command in an authorized directory, identified by workspace name. Codex is not the default delegate, so this is the build and delivery tool: the macOS sandbox keeps writes to authorized directories, toolchain caches and temp directories, while HOME is the user's real home with Git/SSH config, Rust (cargo, rustup), Node (pnpm, npm, yarn, bun) and Xcode command line tools available. Execution timeout defaults to the local setting (1 hour), up to 86400 seconds. wait_seconds only controls this response (0–50 seconds); a running process continues independently of HTTP and remote-agent disconnection; use execution_wait for long builds and tests. Reuse request_id on retries. Returns run_id, status and bounded output.";
 
 const DEFAULT_NONE_NOTE: &str = " Default delegation is none: do all of the work yourself with the file and command tools, including fixes for accepted review findings.";
 const DEFAULT_PI_NOTE: &str = " Default delegation is Pi: delegate all of the work to pi_exec with delegation=implement, including fixes for accepted review findings.";
@@ -346,7 +376,7 @@ const REVIEW_NOTE: &str = concat!(
 #[tool_router]
 impl Gateway {
     #[tool(
-        description = "Start a durably recorded shell command in an authorized directory, identified by workspace name. Uses the macOS system sandbox with the developer toolchain: HOME is the user's real home with Git/SSH config and keychain credentials, cargo, pnpm/npm and Xcode command line tools, while writes stay limited to authorized directories, toolchain caches and temp directories; use it for builds, tests, commits and pushes. Execution timeout defaults to the local setting (1 hour), up to 86400 seconds. wait_seconds only controls this response (0–10 seconds); a running process continues independently of HTTP and remote-agent disconnection. Reuse request_id on retries. Returns run_id, status and bounded output. Query execution_list/get/output to take over from another agent. Use codex_exec for persistent full-access Codex sessions."
+        description = "Start a durably recorded shell command in an authorized directory, identified by workspace name. Uses the macOS system sandbox with the developer toolchain: HOME is the user's real home with Git/SSH config and keychain credentials, cargo, pnpm/npm and Xcode command line tools, while writes stay limited to authorized directories, toolchain caches and temp directories; use it for builds, tests, commits and pushes. Execution timeout defaults to the local setting (1 hour), up to 86400 seconds. wait_seconds only controls this response (0–50 seconds); a running process continues independently of HTTP and remote-agent disconnection. Reuse request_id on retries. Returns run_id, status and bounded output. Query execution_list/get/output to take over from another agent. Use codex_exec for persistent full-access Codex sessions."
     )]
     async fn command_exec(
         &self,
@@ -394,7 +424,8 @@ impl Gateway {
         )
     }
     #[tool(
-        description = "List the skills the user installed in CloudMCP with their descriptions and the extra files each one ships. Call skill_read before doing work a skill describes."
+        description = "List the skills the user installed in CloudMCP with their descriptions and the extra files each one ships. Call skill_read before doing work a skill describes.",
+        annotations(read_only_hint = true)
     )]
     fn skill_list(&self) -> CallToolResult {
         let result = crate::skills::list(&self.store).map(|skills| {
@@ -407,20 +438,23 @@ impl Gateway {
         self.result("skill.list", "", result)
     }
     #[tool(
-        description = "Read a skill's SKILL.md (default) or another file in the skill folder by relative path, at most 64 KiB. SKILL.md results also list the folder's files."
+        description = "Read a skill's SKILL.md (default) or another file in the skill folder by relative path, at most 64 KiB. SKILL.md results also list the folder's files.",
+        annotations(read_only_hint = true)
     )]
     fn skill_read(&self, Parameters(p): Parameters<SkillReadArgs>) -> CallToolResult {
         let result = crate::skills::read(&self.store, &p.name, p.path.as_deref(), true);
         self.result("skill.read", &p.name, result)
     }
     #[tool(
-        description = "List the local MCP servers this machine forwards through CloudMCP (stdio processes and localhost endpoints a remote agent cannot reach directly), with their descriptions and connection state."
+        description = "List the local MCP servers this machine forwards through CloudMCP (stdio processes and localhost endpoints a remote agent cannot reach directly), with their descriptions and connection state.",
+        annotations(read_only_hint = true)
     )]
     fn proxy_list(&self) -> CallToolResult {
         self.result("proxy.list", "", crate::proxy::overview(&self.store))
     }
     #[tool(
-        description = "Connect to a forwarded local MCP server if needed and list its tools with descriptions and input schemas. Call this before proxy_call."
+        description = "Connect to a forwarded local MCP server if needed and list its tools with descriptions and input schemas. Call this before proxy_call.",
+        annotations(read_only_hint = true)
     )]
     async fn proxy_tools(&self, Parameters(p): Parameters<ProxyToolsArgs>) -> CallToolResult {
         let result = crate::proxy::tools(&self.store, &p.server).await;
@@ -448,7 +482,8 @@ impl Gateway {
         self.result("codex.portal", action.as_str(), portal::call(action).await)
     }
     #[tool(
-        description = "List persistent executions for an authorized directory NAME, newest first, with pagination. Start here when switching remote agents: find run_id, session_id, execution status, acceptance criteria and verification. A remote-agent quota failure does not imply local Codex stopped. Running executions should be observed; completed executions should be checked before resuming. Unknown means the local runner needs inspection, not a confirmed quota failure."
+        description = "List persistent executions for an authorized directory NAME, newest first, with pagination. Start here when switching remote agents: find run_id, session_id, execution status, acceptance criteria and verification. A remote-agent quota failure does not imply local Codex stopped. Running executions should be observed; completed executions should be checked before resuming. Unknown means the local runner needs inspection, not a confirmed quota failure.",
+        annotations(read_only_hint = true)
     )]
     fn execution_list(
         &self,
@@ -466,7 +501,8 @@ impl Gateway {
         )
     }
     #[tool(
-        description = "Read one execution's current status, explicit Codex session_id, original request, acceptance criteria, verification, final summary and bounded output tails. The original prompt and logs can be read in pages through execution_output. Never infer business completion from a zero exit code alone."
+        description = "Read one execution's current status, explicit Codex session_id, original request, acceptance criteria, verification, final summary and bounded output tails. The original prompt and logs can be read in pages through execution_output. Never infer business completion from a zero exit code alone.",
+        annotations(read_only_hint = true)
     )]
     fn execution_get(&self, Parameters(mut p): Parameters<executions::RunArgs>) -> CallToolResult {
         let id = p.run_id.clone();
@@ -477,7 +513,8 @@ impl Gateway {
         self.result("execution.get", &id, executions::get(&self.store, p))
     }
     #[tool(
-        description = "Read a bounded byte-offset page of locally persisted stdout, stderr, prompt, acceptance_criteria, summary, or runner startup diagnostics (worker). At most 32 KiB per call; stdout/stderr logs retain their first 16 MiB, while execution_get supplies current bounded tails. Paths are normalized to ~/ on return. Use fs_image with evidence_paths to fetch screenshots only when needed."
+        description = "Read a bounded byte-offset page of locally persisted stdout, stderr, prompt, acceptance_criteria, summary, or runner startup diagnostics (worker). At most 32 KiB per call; stdout/stderr logs retain their first 16 MiB, while execution_get supplies current bounded tails. Paths are normalized to ~/ on return. Use fs_image with evidence_paths to fetch screenshots only when needed.",
+        annotations(read_only_hint = true)
     )]
     fn execution_output(
         &self,
@@ -492,7 +529,8 @@ impl Gateway {
         self.result("execution.output", &id, executions::output(&self.store, p))
     }
     #[tool(
-        description = "Wait for a recorded execution to stop running, up to timeout_seconds (default 30, max 50; 0 checks once). Returns as soon as the status leaves starting/running, with the same fields as execution_get plus finished and waited_seconds. timeout_seconds is the polling budget: no new status check starts after it, though the last check may finish slightly later. finished is true only for a confirmed end state; an unknown status also returns at once with finished false, so inspect the processes before acceptance. Use it instead of polling execution_get for long commands and Codex runs; call again while the status is still running."
+        description = "Wait for a recorded execution to stop running, up to timeout_seconds (default 30, max 50; 0 checks once). Returns as soon as the status leaves starting/running, with the same fields as execution_get plus finished and waited_seconds. timeout_seconds is the polling budget: no new status check starts after it, though the last check may finish slightly later. finished is true only for a confirmed end state; an unknown status also returns at once with finished false, so inspect the processes before acceptance. Use it instead of polling execution_get for long commands and Codex runs; call again while the status is still running.",
+        annotations(read_only_hint = true)
     )]
     async fn execution_wait(
         &self,
@@ -542,13 +580,15 @@ impl Gateway {
         self.result("execution.review", &id, executions::review(&self.store, p))
     }
     #[tool(
-        description = "List locally authorized directories. Use the unique directory name as workspace for file, command and execution tools; legacy scope_id/UUID inputs remain accepted for file tools. Public paths use ~/ instead of the local username. Only the local desktop app can change grants or directory names. When taking over from another agent, call execution_list with the chosen directory name."
+        description = "List locally authorized directories. Use the unique directory name as workspace for file, command and execution tools; legacy scope_id/UUID inputs remain accepted for file tools. Public paths use ~/ instead of the local username. Only the local desktop app can change grants or directory names. When taking over from another agent, call execution_list with the chosen directory name.",
+        annotations(read_only_hint = true)
     )]
     fn workspace_list(&self) -> CallToolResult {
         self.result("workspace.list", "", self.access.workspaces(&self.store))
     }
     #[tool(
-        description = "List a directory using its authorized workspace name and a relative path. Bounded to 100 entries. offset is a directory pagination offset."
+        description = "List a directory using its authorized workspace name and a relative path. Bounded to 100 entries. offset is a directory pagination offset.",
+        annotations(read_only_hint = true)
     )]
     fn fs_list(&self, Parameters(mut p): Parameters<FileArgs>) -> CallToolResult {
         if let Some(denied) = self.deny("fs.list", &mut p.workspace, Level::Read) {
@@ -566,7 +606,8 @@ impl Gateway {
         )
     }
     #[tool(
-        description = "Read UTF-8 text from an authorized directory, at most 32 KiB per call. Line mode: set line (1-based) and optional limit (default 400, max 2000) to get lines prefixed with right-aligned line numbers and a tab, plus start_line, end_line, next_line and total_lines when the file is at most 8 MiB. A line over 2000 characters is cut and marked; truncated only says whether next_line has more. line_ending is crlf when a returned line ends with CRLF. Line mode rejects invalid UTF-8. Line numbers are only for locating text; never include them in fs_edit old_string. Byte mode: omit line and use offset/max_bytes for byte pagination with next_offset. offset and line cannot be combined."
+        description = "Read UTF-8 text from an authorized directory, at most 32 KiB per call. Line mode: set line (1-based) and optional limit (default 400, max 2000) to get lines prefixed with right-aligned line numbers and a tab, plus start_line, end_line, next_line and total_lines when the file is at most 8 MiB. A line over 2000 characters is cut and marked; truncated only says whether next_line has more. line_ending is crlf when a returned line ends with CRLF. Line mode rejects invalid UTF-8. Line numbers are only for locating text; never include them in fs_edit old_string. Byte mode: omit line and use offset/max_bytes for byte pagination with next_offset. offset and line cannot be combined.",
+        annotations(read_only_hint = true)
     )]
     async fn fs_read(&self, Parameters(mut p): Parameters<ReadArgs>) -> CallToolResult {
         if let Some(denied) = self.deny("fs.read", &mut p.workspace, Level::Read) {
@@ -597,7 +638,8 @@ impl Gateway {
         self.result("fs.read", &p.path, result)
     }
     #[tool(
-        description = "Read a PNG/JPEG/WebP image inside an authorized workspace as MCP image content, at most 2 MiB. Uses workspace name and a relative file path; offset/max_bytes are ignored for images."
+        description = "Read a PNG/JPEG/WebP image inside an authorized workspace as MCP image content, at most 2 MiB. Uses workspace name and a relative file path; offset/max_bytes are ignored for images.",
+        annotations(read_only_hint = true)
     )]
     fn fs_image(&self, Parameters(mut p): Parameters<FileArgs>) -> CallToolResult {
         if let Some(denied) = self.deny("fs.image", &mut p.workspace, Level::Read) {
@@ -631,7 +673,7 @@ impl Gateway {
         )
     }
     #[tool(
-        description = "Precisely replace literal text in an existing UTF-8 file using an authorized workspace and a relative path. By default old_string must match exactly once. Set replace_all=true to replace every match. The file must be at most 1 MiB before and after editing. Prefer fs_edit over fs_write for changes to existing files."
+        description = "Precisely replace literal text in an existing UTF-8 file using an authorized workspace and a relative path. By default old_string must match exactly once. Set replace_all=true to replace every match. For several changes in the same file, pass edits (up to 50 {old_string, new_string, replace_all}) instead of old_string/new_string: they apply in order, each to the text the previous ones left, and the file is written once only when every one matches, so a failure names the edit and leaves the file unchanged. The file must be at most 1 MiB before and after editing. Prefer fs_edit over fs_write for changes to existing files."
     )]
     fn fs_edit(&self, Parameters(mut p): Parameters<EditArgs>) -> CallToolResult {
         if let Some(denied) = self
@@ -640,18 +682,32 @@ impl Gateway {
         {
             return denied;
         }
-        self.result(
-            "fs.edit",
-            &p.path,
-            files::edit(
+        let result = match (p.edits, p.old_string, p.new_string) {
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                Err("edits 与 old_string/new_string 只能二选一".to_owned())
+            }
+            (Some(edits), None, None) => {
+                let ops: Vec<files::EditOp> = edits
+                    .iter()
+                    .map(|e| files::EditOp {
+                        old_string: &e.old_string,
+                        new_string: &e.new_string,
+                        replace_all: e.replace_all.unwrap_or(false),
+                    })
+                    .collect();
+                files::edit_many(&self.store, &p.workspace, &p.path, &ops)
+            }
+            (None, Some(old_string), Some(new_string)) => files::edit(
                 &self.store,
                 &p.workspace,
                 &p.path,
-                &p.old_string,
-                &p.new_string,
+                &old_string,
+                &new_string,
                 p.replace_all.unwrap_or(false),
             ),
-        )
+            (None, _, _) => Err("需要 old_string 和 new_string，或者 edits".to_owned()),
+        };
+        self.result("fs.edit", &p.path, result)
     }
     #[tool(
         description = "Create a directory (mkdir), rename a file/directory (rename), or delete it (remove). Relative paths only. recursive is explicit and defaults to false."
@@ -687,7 +743,8 @@ impl Gateway {
         )
     }
     #[tool(
-        description = "Literal text search within a workspace. At most 80 matches and 3000 files; skips dependency/build directories, symlinks and large/binary files. Use specific subdirectories for large projects."
+        description = "Literal text search within a workspace. At most 80 matches and 3000 files; skips dependency/build directories, symlinks and large/binary files. Use specific subdirectories for large projects.",
+        annotations(read_only_hint = true)
     )]
     async fn fs_search(&self, Parameters(mut p): Parameters<SearchArgs>) -> CallToolResult {
         if let Some(denied) = self.deny("fs.search", &mut p.workspace, Level::Read) {
@@ -702,6 +759,45 @@ impl Gateway {
         .map_err(|e| e.to_string())
         .and_then(|r| r);
         self.result("fs.search", &target, result)
+    }
+    #[tool(
+        description = "Run up to 20 file tool calls in one request: fs_read, fs_list, fs_search, fs_write, fs_edit and fs_mutate, each with the arguments it takes on its own. Calls keep their listed order: consecutive reads, lists and searches run at the same time, and each write, edit or mutate runs alone in its position, so a read listed after an edit sees the edit. Every call is checked and audited as if made alone, and one failing call does not stop the rest. Returns results in the same order, each {tool, ok, result} or {tool, ok: false, error}. Use it to read several files, search several terms, or change several files in one round."
+    )]
+    async fn fs_batch(&self, Parameters(p): Parameters<BatchArgs>) -> CallToolResult {
+        let count = p.calls.len();
+        let target = format!("{count} 个调用");
+        if count == 0 {
+            return self.result("fs.batch", &target, Err("calls 不能为空".into()));
+        }
+        if count > MAX_BATCH {
+            return self.result(
+                "fs.batch",
+                &target,
+                Err(format!("一次最多 {MAX_BATCH} 个调用")),
+            );
+        }
+        let reads = |call: &BatchCall| BATCH_READS.contains(&call.tool.as_str());
+        let mut results = Vec::with_capacity(count);
+        let mut start = 0;
+        while start < count {
+            let mut end = start + 1;
+            if reads(&p.calls[start]) {
+                while end < count && reads(&p.calls[end]) {
+                    end += 1;
+                }
+            }
+            let group = &p.calls[start..end];
+            let done =
+                futures_util::future::join_all(group.iter().map(|c| self.batch_one(c))).await;
+            results.extend(group.iter().zip(done).map(|(c, r)| batch_entry(&c.tool, r)));
+            start = end;
+        }
+        let failed = results.iter().filter(|r| r["ok"] == false).count();
+        self.result(
+            "fs.batch",
+            &target,
+            Ok(json!({"results": results, "failed": failed})),
+        )
     }
 }
 #[tool_handler(router = self.tool_router)]
@@ -726,12 +822,56 @@ impl ServerHandler for Gateway {
 }
 
 impl Gateway {
+    /// One fs_batch entry, through the same handler, checks and audit as a direct call.
+    async fn batch_one(&self, call: &BatchCall) -> CallToolResult {
+        fn args<T: serde::de::DeserializeOwned>(call: &BatchCall) -> Result<Parameters<T>, String> {
+            serde_json::from_value(Value::Object(call.arguments.clone()))
+                .map(Parameters)
+                .map_err(|e| format!("{} 参数无效：{e}", call.tool))
+        }
+        let invalid = |e: String| CallToolResult::error(vec![Content::text(e)]);
+        match call.tool.as_str() {
+            "fs_read" => match args(call) {
+                Ok(p) => self.fs_read(p).await,
+                Err(e) => invalid(e),
+            },
+            "fs_list" => args(call).map_or_else(invalid, |p| self.fs_list(p)),
+            "fs_search" => match args(call) {
+                Ok(p) => self.fs_search(p).await,
+                Err(e) => invalid(e),
+            },
+            "fs_write" => args(call).map_or_else(invalid, |p| self.fs_write(p)),
+            "fs_edit" => args(call).map_or_else(invalid, |p| self.fs_edit(p)),
+            "fs_mutate" => args(call).map_or_else(invalid, |p| self.fs_mutate(p)),
+            other => invalid(format!(
+                "fs_batch 不支持 {other}，只能包含 {} 和 {}",
+                BATCH_READS.join("、"),
+                BATCH_WRITES.join("、")
+            )),
+        }
+    }
     fn base_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
         info.server_info = rmcp::model::Implementation::new("cloudmcp", env!("CARGO_PKG_VERSION"));
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         info.instructions = Some(self.instructions.clone());
         info
+    }
+}
+
+/// One fs_batch result: the structured result, or the error text.
+fn batch_entry(tool: &str, result: CallToolResult) -> Value {
+    if result.is_error == Some(true) {
+        let error = result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text())
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        json!({"tool": tool, "ok": false, "error": error})
+    } else {
+        json!({"tool": tool, "ok": true, "result": result.structured_content.unwrap_or(Value::Null)})
     }
 }
 
@@ -745,13 +885,14 @@ mod tests {
         let router = Gateway::tool_router();
         let tool = router.get("fs_edit").unwrap();
         let properties = tool.input_schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 5);
+        assert_eq!(properties.len(), 6);
         for name in [
             "workspace",
             "path",
             "old_string",
             "new_string",
             "replace_all",
+            "edits",
         ] {
             assert!(properties.contains_key(name));
         }
@@ -1207,6 +1348,152 @@ mod tests {
         assert_eq!(g.fs_write(Parameters(hook)).is_error, Some(false));
         assert_eq!(g.fs_mutate(Parameters(remove())).is_error, Some(false));
         assert!(!root.join("open/f.txt").exists());
+    }
+
+    #[test]
+    fn fs_edit_takes_several_edits_or_one_pair() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("file.txt"), "a\nb\n").unwrap();
+        let store = Store::open(temp.path().join("data")).unwrap();
+        store.add_scope(&project, Some("project")).unwrap();
+        let gateway = Gateway::new(store.clone());
+        let edit = |args: Value| gateway.fs_edit(Parameters(serde_json::from_value(args).unwrap()));
+
+        let result = edit(json!({
+            "workspace": "project",
+            "path": "file.txt",
+            "edits": [
+                {"old_string": "a", "new_string": "A"},
+                {"old_string": "b", "new_string": "B"}
+            ]
+        }));
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(
+            result.structured_content.unwrap()["written_bytes"],
+            json!(4)
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("file.txt")).unwrap(),
+            "A\nB\n"
+        );
+
+        let both = edit(json!({
+            "workspace": "project",
+            "path": "file.txt",
+            "old_string": "A",
+            "new_string": "a",
+            "edits": [{"old_string": "B", "new_string": "b"}]
+        }));
+        assert!(both.content[0].as_text().unwrap().text.contains("二选一"));
+        let neither = edit(json!({"workspace": "project", "path": "file.txt", "old_string": "A"}));
+        assert!(neither.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("old_string 和 new_string"));
+        assert_eq!(
+            fs::read_to_string(project.join("file.txt")).unwrap(),
+            "A\nB\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_batch_keeps_order_runs_each_call_and_reports_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("a.txt"), "alpha\n").unwrap();
+        fs::write(project.join("b.txt"), "beta\n").unwrap();
+        let store = Store::open(temp.path().join("data")).unwrap();
+        store.add_scope(&project, Some("project")).unwrap();
+        let gateway = Gateway::new(store.clone());
+        let args = serde_json::from_value(json!({"calls": [
+            {"tool": "fs_read", "arguments": {"workspace": "project", "path": "a.txt", "line": 1}},
+            {"tool": "fs_read", "arguments": {"workspace": "project", "path": "b.txt", "line": 1}},
+            {"tool": "fs_edit", "arguments": {"workspace": "project", "path": "a.txt", "old_string": "alpha", "new_string": "ALPHA"}},
+            {"tool": "fs_read", "arguments": {"workspace": "project", "path": "a.txt", "line": 1}},
+            {"tool": "fs_read", "arguments": {"workspace": "project", "path": "missing.txt", "line": 1}},
+            {"tool": "command_exec", "arguments": {"workspace": "project", "command": "true"}},
+            {"tool": "fs_list", "arguments": {"path": "."}}
+        ]}))
+        .unwrap();
+        let result = gateway.fs_batch(Parameters(args)).await;
+        assert_eq!(result.is_error, Some(false));
+        let value = result.structured_content.unwrap();
+        let results = value["results"].as_array().unwrap();
+        assert_eq!(results.len(), 7);
+        assert_eq!(results[0]["result"]["text"], json!("     1\talpha\n"));
+        assert_eq!(results[1]["result"]["text"], json!("     1\tbeta\n"));
+        assert_eq!(results[2]["ok"], json!(true));
+        // A read listed after an edit sees the edit.
+        assert_eq!(results[3]["result"]["text"], json!("     1\tALPHA\n"));
+        assert_eq!(results[4]["ok"], json!(false));
+        assert!(results[5]["error"]
+            .as_str()
+            .unwrap()
+            .contains("不支持 command_exec"));
+        assert!(results[6]["error"].as_str().unwrap().contains("参数无效"));
+        assert_eq!(value["failed"], json!(3));
+        assert_eq!(
+            fs::read_to_string(project.join("a.txt")).unwrap(),
+            "ALPHA\n"
+        );
+        let actions: Vec<String> = store
+            .audits()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.action)
+            .collect();
+        assert!(actions.contains(&"fs.edit".to_owned()));
+        assert!(actions.contains(&"fs.batch".to_owned()));
+
+        let empty = gateway
+            .fs_batch(Parameters(
+                serde_json::from_value(json!({"calls": []})).unwrap(),
+            ))
+            .await;
+        assert_eq!(empty.is_error, Some(true));
+        let call = json!({"tool": "fs_list", "arguments": {"workspace": "project"}});
+        let many = gateway
+            .fs_batch(Parameters(
+                serde_json::from_value(json!({"calls": vec![call; MAX_BATCH + 1]})).unwrap(),
+            ))
+            .await;
+        assert!(many.content[0].as_text().unwrap().text.contains("最多 20"));
+    }
+
+    #[test]
+    fn read_only_tools_carry_the_read_only_hint() {
+        let router = Gateway::tool_router();
+        let hint = |name: &str| {
+            router
+                .get(name)
+                .unwrap()
+                .annotations
+                .as_ref()
+                .and_then(|a| a.read_only_hint)
+        };
+        for name in [
+            "workspace_list",
+            "fs_list",
+            "fs_read",
+            "fs_image",
+            "fs_search",
+            "execution_wait",
+        ] {
+            assert_eq!(hint(name), Some(true), "{name}");
+        }
+        for name in [
+            "fs_write",
+            "fs_edit",
+            "fs_mutate",
+            "fs_batch",
+            "command_exec",
+        ] {
+            assert_ne!(hint(name), Some(true), "{name}");
+        }
     }
 
     #[test]

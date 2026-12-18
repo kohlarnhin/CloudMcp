@@ -199,7 +199,7 @@ const previewSkills: Array<{ name: string; description: string; enabled: boolean
     content: '---\nname: webapp-testing\ndescription: Playwright testing.\n---\n' },
 ];
 let previewPrompt: string | null = null;
-const previewDefault = 'CloudMCP exposes local filesystem tools and persistent background commands to remote agents. Start with workspace_list and use the authorized directory NAME as workspace. Prefer fs_edit when modifying existing files; read with fs_read line mode to locate the text first, and fs_search to find code. command_exec runs with the developer toolchain…';
+const previewDefault = 'CloudMCP exposes local filesystem tools and persistent background commands to remote agents. Start with workspace_list and use the authorized directory NAME as workspace. Prefer fs_edit when modifying existing files; read with fs_read line mode to locate the text first, and fs_search to find code. Put several replacements in one file into a single fs_edit with edits, and run independent reads, searches and edits together in one fs_batch call instead of one call each. command_exec runs with the developer toolchain…';
 function previewAppendix() {
   const s = snapshot.settings;
   const parts = [{ none: 'Default delegation: none. Read, edit, build, test, fix, commit and release yourself with the fs_* tools and command_exec, including fixes for accepted review findings.',

@@ -12,6 +12,7 @@ const DEFAULT_PROMPT: &str = concat!(
     "CloudMCP exposes local filesystem tools and persistent background commands to remote agents. ",
     "Start with workspace_list and use the authorized directory NAME as workspace. ",
     "Prefer fs_edit when modifying existing files; read with fs_read line mode to locate the text first, and fs_search to find code. ",
+    "Put several replacements in one file into a single fs_edit with edits, and run independent reads, searches and edits together in one fs_batch call instead of one call each. ",
     "command_exec runs with the developer toolchain: Git with the user's config and SSH keys, cargo/rustup, pnpm/npm/yarn/bun, and Xcode command line tools, all inside a sandbox that only writes to authorized directories, toolchain caches and temp directories. ",
     "Start long builds and tests with command_exec and follow them with execution_wait and execution_output instead of polling. ",
     "Verify the diff and the project's checks yourself before committing; commit, push or release only when the user asked for it. ",

@@ -293,6 +293,15 @@ pub fn write(store: &Store, scope: &str, path: &str, content: &str) -> AppResult
     atomic_write(&parent, name, content, permissions)?;
     Ok(json!({"written_bytes":content.len()}))
 }
+/// One literal replacement inside an fs_edit call.
+pub struct EditOp<'a> {
+    pub old_string: &'a str,
+    pub new_string: &'a str,
+    pub replace_all: bool,
+}
+/// Most replacements one fs_edit call may carry.
+pub const MAX_EDITS: usize = 50;
+
 pub fn edit(
     store: &Store,
     scope: &str,
@@ -301,11 +310,43 @@ pub fn edit(
     new_string: &str,
     replace_all: bool,
 ) -> AppResult<Value> {
-    if old_string.is_empty() {
-        return Err("old_string 不能为空".into());
+    let op = EditOp {
+        old_string,
+        new_string,
+        replace_all,
+    };
+    let value = edit_many(store, scope, path, &[op])?;
+    let first = &value["edits"][0];
+    Ok(json!({
+        "replacements": first["replacements"],
+        "written_bytes": value["written_bytes"],
+        "first_line": first["first_line"],
+    }))
+}
+/// Applies several replacements to one file in order, inside one lock, and writes the file
+/// once only when every replacement matched. Each replacement sees the text the previous ones
+/// left. A failing replacement is named by its 1-based position and leaves the file unchanged.
+pub fn edit_many(store: &Store, scope: &str, path: &str, ops: &[EditOp]) -> AppResult<Value> {
+    if ops.is_empty() {
+        return Err("edits 不能为空".into());
     }
-    if old_string == new_string {
-        return Err("new_string 必须与 old_string 不同".into());
+    if ops.len() > MAX_EDITS {
+        return Err(format!("一次最多 {MAX_EDITS} 处编辑"));
+    }
+    let tag = |index: usize, message: String| {
+        if ops.len() > 1 {
+            format!("第 {} 处编辑：{message}", index + 1)
+        } else {
+            message
+        }
+    };
+    for (index, op) in ops.iter().enumerate() {
+        if op.old_string.is_empty() {
+            return Err(tag(index, "old_string 不能为空".into()));
+        }
+        if op.old_string == op.new_string {
+            return Err(tag(index, "new_string 必须与 old_string 不同".into()));
+        }
     }
     let (dir, path) = open_path(store, scope, path, false)?;
     let _mutation = FILE_MUTATIONS.lock().unwrap();
@@ -336,19 +377,37 @@ pub fn edit(
     if bytes.len() > MAX_WRITE_BYTES {
         return Err("待修改文件大小不能超过 1 MiB".into());
     }
-    let text = std::str::from_utf8(&bytes)
+    let original = std::str::from_utf8(&bytes)
         .ok()
         .filter(|text| !text.as_bytes().contains(&0))
         .ok_or("只能修改不含 NUL 的 UTF-8 文本文件")?;
 
-    let mut matches = text.match_indices(old_string);
+    let mut text = original.to_owned();
+    let mut results = Vec::with_capacity(ops.len());
+    for (index, op) in ops.iter().enumerate() {
+        let (updated, replacements, first_line) =
+            replace_in(&text, op).map_err(|e| tag(index, e))?;
+        if updated.len() > MAX_WRITE_BYTES {
+            return Err(tag(index, "替换后的文件大小不能超过 1 MiB".into()));
+        }
+        text = updated;
+        results.push(json!({"replacements":replacements,"first_line":first_line}));
+    }
+    atomic_write(&parent, name, &text, Some(metadata.permissions()))
+        .map_err(|e| format!("无法写回待修改文件：{e}"))?;
+    Ok(json!({"edits":results,"written_bytes":text.len()}))
+}
+/// One replacement on text in memory: the new text, how many matches it replaced and the
+/// line of the first match.
+fn replace_in(text: &str, op: &EditOp) -> Result<(String, usize, usize), String> {
+    let mut matches = text.match_indices(op.old_string);
     let (first_offset, _) = matches
         .next()
         .ok_or("未找到 old_string，请先 fs_read 确认当前内容")?;
     let line_number = |offset| 1 + text[..offset].bytes().filter(|&byte| byte == b'\n').count();
     let first_line = line_number(first_offset);
     let replacements = 1 + matches.clone().count();
-    if replacements > 1 && !replace_all {
+    if replacements > 1 && !op.replace_all {
         let mut lines = vec![first_line.to_string()];
         lines.extend(
             matches
@@ -361,16 +420,16 @@ pub fn edit(
             lines.join("、")
         ));
     }
-
-    let written_bytes = (text.len() - replacements * old_string.len())
-        .saturating_add(replacements.saturating_mul(new_string.len()));
+    let written_bytes = (text.len() - replacements * op.old_string.len())
+        .saturating_add(replacements.saturating_mul(op.new_string.len()));
     if written_bytes > MAX_WRITE_BYTES {
         return Err("替换后的文件大小不能超过 1 MiB".into());
     }
-    let updated = text.replace(old_string, new_string);
-    atomic_write(&parent, name, &updated, Some(metadata.permissions()))
-        .map_err(|e| format!("无法写回待修改文件：{e}"))?;
-    Ok(json!({"replacements":replacements,"written_bytes":written_bytes,"first_line":first_line}))
+    Ok((
+        text.replace(op.old_string, op.new_string),
+        replacements,
+        first_line,
+    ))
 }
 fn open_parent(dir: &Dir, path: &Path) -> io::Result<Dir> {
     dir.open_dir(
@@ -706,6 +765,87 @@ mod tests {
             json!({"replacements":2,"written_bytes":expected.len(),"first_line":2})
         );
         assert_eq!(fs::read_to_string(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn edit_many_applies_in_order_and_writes_once() {
+        let (_temp, store, project) = workspace();
+        let path = project.join("file.txt");
+        fs::write(&path, "a\nb\nc\nb\n").unwrap();
+        let ops = [
+            EditOp {
+                old_string: "a\n",
+                new_string: "A\n",
+                replace_all: false,
+            },
+            EditOp {
+                old_string: "b",
+                new_string: "B",
+                replace_all: true,
+            },
+            // Sees the text the earlier replacements left.
+            EditOp {
+                old_string: "A\nB",
+                new_string: "AB",
+                replace_all: false,
+            },
+        ];
+        let result = edit_many(&store, "project", "file.txt", &ops).unwrap();
+        let expected = "AB\nc\nB\n";
+        assert_eq!(
+            result,
+            json!({
+                "edits": [
+                    {"replacements":1,"first_line":1},
+                    {"replacements":2,"first_line":2},
+                    {"replacements":1,"first_line":1},
+                ],
+                "written_bytes": expected.len(),
+            })
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn edit_many_leaves_the_file_unchanged_when_one_edit_fails() {
+        let (_temp, store, project) = workspace();
+        let path = project.join("file.txt");
+        fs::write(&path, "one\ntwo\n").unwrap();
+        let ops = [
+            EditOp {
+                old_string: "one",
+                new_string: "1",
+                replace_all: false,
+            },
+            EditOp {
+                old_string: "three",
+                new_string: "3",
+                replace_all: false,
+            },
+        ];
+        let error = edit_many(&store, "project", "file.txt", &ops).unwrap_err();
+        assert!(error.starts_with("第 2 处编辑："));
+        assert!(error.contains("未找到 old_string"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+
+        let ops = [
+            EditOp {
+                old_string: "one",
+                new_string: "1",
+                replace_all: false,
+            },
+            EditOp {
+                old_string: "two",
+                new_string: "two",
+                replace_all: false,
+            },
+        ];
+        let error = edit_many(&store, "project", "file.txt", &ops).unwrap_err();
+        assert!(error.starts_with("第 2 处编辑：new_string 必须与 old_string 不同"));
+        assert!(edit_many(&store, "project", "file.txt", &[])
+            .unwrap_err()
+            .contains("edits 不能为空"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "one\ntwo\n");
     }
 
     #[test]
