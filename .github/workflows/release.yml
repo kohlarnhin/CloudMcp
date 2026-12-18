@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'
+      # Test builds: published as GitHub prereleases, which releases/latest (the updater feed) skips.
+      - '[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+'
 
 permissions:
   contents: read
@@ -47,8 +49,8 @@ jobs:
           import { readFileSync } from 'node:fs';
           const tag = process.env.GITHUB_REF_NAME;
           const read = (file) => readFileSync(file, 'utf8');
-          if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(tag)) {
-            throw new Error(`Expected a tag in X.Y.Z format, got ${tag}`);
+          if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-beta\.(0|[1-9]\d*))?$/.test(tag)) {
+            throw new Error(`Expected a tag in X.Y.Z or X.Y.Z-beta.N format, got ${tag}`);
           }
           const versions = {
             'package.json': JSON.parse(read('package.json')).version,
@@ -276,6 +278,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag="$GITHUB_REF_NAME"
+          # A beta tag becomes a prerelease and never the latest release, so the updater feed
+          # (releases/latest/download/latest.json) keeps pointing at the last stable version.
+          channel=()
+          if [[ "$tag" == *-beta.* ]]; then
+            channel=(--prerelease --latest=false)
+          fi
           draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
           if [[ "$draft" == false ]]; then
             echo "Release $tag is already published."
@@ -296,7 +304,7 @@ jobs:
           NOTES
           } | sed 's/^          //' > release-body.md
           if [[ "$draft" != true ]]; then
-            gh release create "$tag" --draft --verify-tag --title "CloudMCP $tag" --notes-file release-body.md
+            gh release create "$tag" --draft "${channel[@]}" --verify-tag --title "CloudMCP $tag" --notes-file release-body.md
           else
             gh release edit "$tag" --notes-file release-body.md
           fi
@@ -308,4 +316,4 @@ jobs:
             assets+=("$linux" "$linux.sha256")
           done
           gh release upload "$tag" "${assets[@]}" --clobber
-          gh release edit "$tag" --draft=false
+          gh release edit "$tag" --draft=false "${channel[@]}"

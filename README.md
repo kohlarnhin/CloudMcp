@@ -53,6 +53,8 @@ pnpm tauri build --bundles app --config src-tauri/tauri.macos-bundle.conf.json
 
 发布前在 `package.json`、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 中同步版本号，运行 `cargo check --manifest-path src-tauri/Cargo.toml` 更新 Rust 锁文件，然后提交并推送。用不带 `v` 的 `X.Y.Z` 标签触发 GitHub Actions，首个标签是 `0.1.0`。
 
+测试版用 `X.Y.Z-beta.N` 标签（版本号同步改成同样的值，`CHANGELOG.md` 写对应小节）。工作流同样打包签名，但发布为 GitHub 预发布且不设为最新版本；应用内更新读取 `releases/latest` 的 `latest.json`，只会看到正式版，所以测试版只给手动下载安装的人用。之后发布的正式版 `X.Y.Z` 版本更高，测试版用户会正常收到更新。
+
 ```sh
 git tag -a 0.1.1 -m 'CloudMCP 0.1.1'
 git push origin 0.1.1
