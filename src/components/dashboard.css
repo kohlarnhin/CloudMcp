@@ -362,7 +362,7 @@
   flex: none;
   padding: 2px 6px;
   border-radius: 999px;
-  background: var(--h1-track);
+  box-shadow: inset 0 0 0 .5px var(--card-border);
   font-size: 10.5px;
   line-height: 13px;
   white-space: nowrap;
@@ -733,3 +733,49 @@ button.status-tile:hover { border-color: rgba(0, 0, 0, .18); }
 .share-dialog .segmented-indicator { background: hsl(var(--foreground)); box-shadow: none; transition: none; }
 .share-dialog .segmented-control .segmented-option[aria-checked="true"] { color: hsl(var(--background)); }
 .share-dialog .h1-field { background: transparent; }
+
+/* 授权目录 / MCP 转发 / Skill：白底描边卡片网格，按宽度一行排 N 个。 */
+.item-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+}
+.item-card {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 12px 10px 14px;
+  border: .5px solid var(--card-border);
+  border-radius: 14px;
+  background-color: var(--card);
+}
+.item-card[data-enabled="false"] > :not(.item-card-head),
+.item-card[data-enabled="false"] .item-card-title,
+.item-card[data-enabled="false"] .h1-status-dot { opacity: .55; }
+.item-card-head { display: flex; min-height: 30px; align-items: center; gap: 9px; }
+.item-card-head > .h1-switch { margin-left: auto; flex: none; }
+.item-card-title { min-width: 0; flex: 1; font-size: 13.5px; font-weight: 600; }
+.item-card-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.item-card-code { color: hsl(var(--muted-foreground)); font-size: 11.5px; }
+.item-card-desc {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: hsl(var(--muted-foreground));
+  font-size: 12.5px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.item-card-desc[data-lines="3"] { -webkit-line-clamp: 3; }
+.item-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: .5px solid var(--h1-line);
+}
+.dash-kind[data-tone="working"] { color: var(--h1-working); }
+.app-main:is([data-page="directories"], [data-page="mcp"], [data-page="skills"]) .dash-main { width: min(100%, 1240px); }

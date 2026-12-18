@@ -307,19 +307,18 @@ export function SkillsPage() {
         <EmptyTitle>还没有 Skill</EmptyTitle>
         <EmptyDescription>可以新建，或从 Claude Code、Codex、Pi 的 skills 目录导入。</EmptyDescription>
       </Empty>
-        : <ul className="h1-group" aria-label="Skill">
-          {skills.map(skill => <li key={skill.name} className="proxy-row" data-skill={skill.name}>
-            <div className="proxy-row-main">
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="dash-truncate text-sm font-semibold">{skill.name}</span>
-                {skill.files.length > 0 && <span className="dash-kind">{skill.files.length} 个文件</span>}
-              </div>
-              <p className="settings-help skill-description" title={skill.description}>{skill.description}</p>
+        : <ul className="item-grid" aria-label="Skill">
+          {skills.map(skill => <li key={skill.name} className="item-card" data-skill={skill.name} data-enabled={skill.enabled}>
+            <div className="item-card-head">
+              <span className="item-card-title dash-truncate" title={skill.name}>{skill.name}</span>
+              <Switch checked={skill.enabled} aria-label={`启用 ${skill.name}`} onCheckedChange={value => { void toggle(skill, value); }} />
             </div>
-            <div className="proxy-row-actions">
+            {skill.files.length > 0 && <div className="item-card-tags"><span className="dash-kind">{skill.files.length} 个文件</span></div>}
+            <p className="item-card-desc" data-lines="3" title={skill.description}>{skill.description}</p>
+            <div className="item-card-foot">
+              <span className="flex-1" />
               <Button type="button" variant="ghost" size="icon-sm" aria-label={`编辑 ${skill.name}`} onClick={() => setEditing(skill)}><Pencil /></Button>
               <Button type="button" variant="ghost" size="icon-sm" aria-label={`删除 ${skill.name}`} onClick={() => { void remove(skill); }}><Trash2 /></Button>
-              <Switch checked={skill.enabled} aria-label={`启用 ${skill.name}`} onCheckedChange={value => { void toggle(skill, value); }} />
             </div>
           </li>)}
         </ul>}

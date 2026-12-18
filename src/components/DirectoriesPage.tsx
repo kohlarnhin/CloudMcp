@@ -6,6 +6,7 @@ import type { SnapshotAction } from '../hooks/useSnapshot';
 import { isRunning, workspaceCounts } from '../lib/executions';
 import { shortPath } from '../lib/format';
 import type { Scope, Snapshot } from '../types';
+import { WorkspaceAvatar } from './WorkspaceAvatar';
 import { RenameDirectoryDialog } from './RenameDirectoryDialog';
 import { RevokeDirectoryDialog } from './RevokeDirectoryDialog';
 import Button from './ui/button';
@@ -138,22 +139,26 @@ export function DirectoriesPage({ data, action, onAdd }: { data: Snapshot; actio
     </header>
 
     {disk ? <DiskPanel data={data} action={action} /> : data.scopes.length ? <>
-      <ul className="h1-group directory-list" aria-label="授权目录">
+      <ul className="item-grid" aria-label="授权目录">
         {data.scopes.map(scope => {
-          const active = running.has(scope.name);
-          return <li key={scope.id} className="directory-row" data-directory={scope.id}>
-            <div className="directory-name">
-              {active && <span className="h1-status-dot" data-tone="working" role="img" aria-label="有任务运行中" />}
-              <span className="dash-truncate" title={scope.name}>{scope.name}</span>
+          const active = running.get(scope.name) ?? 0;
+          return <li key={scope.id} className="item-card" data-directory={scope.id}>
+            <div className="item-card-head">
+              <WorkspaceAvatar name={scope.name} className="[--workspace-avatar-size:30px] rounded-[9px] text-[13px]" />
+              <span className="item-card-title dash-truncate" title={scope.name}>{scope.name}</span>
+              {active > 0 && <span className="h1-status-dot" data-tone="working" role="img" aria-label="有任务运行中" />}
             </div>
-            <code className="dash-truncate" title={scope.path}>{shortPath(scope.path)}</code>
-            <DirectoryMenu name={scope.name} onChoose={(kind, trigger) => setDialog({ kind, scope, trigger })} />
+            <code className="item-card-code dash-truncate" title={scope.path}>{shortPath(scope.path)}</code>
+            <div className="item-card-foot">
+              {active > 0
+                ? <span className="dash-kind" data-tone="working">{active} 个任务运行中</span>
+                : <span className="dash-kind">读写</span>}
+              <span className="flex-1" />
+              <DirectoryMenu name={scope.name} onChoose={(kind, trigger) => setDialog({ kind, scope, trigger })} />
+            </div>
           </li>;
         })}
       </ul>
-      <p className="directory-legend">
-        <span className="h1-status-dot" data-tone="working" aria-hidden="true" />有任务运行中
-      </p>
     </> : <Empty data-directories-empty>
       <FolderKey className="size-7 text-muted-foreground" aria-hidden="true" />
       <EmptyTitle>还没有开放的目录</EmptyTitle>

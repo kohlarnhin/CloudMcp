@@ -395,30 +395,31 @@ export function McpPage() {
         <EmptyTitle>还没有转发的 MCP 服务器</EmptyTitle>
         <EmptyDescription>可以手动新增，或从 Pi、Claude、Cursor、Codex 的配置导入。</EmptyDescription>
       </Empty>
-        : <ul className="h1-group" aria-label="MCP 服务器">
+        : <ul className="item-grid" aria-label="MCP 服务器">
           {servers.map(server => {
             const target = targetOf(server);
             const toolNames = tools[server.name];
-            return <li key={server.name} className="proxy-row" data-proxy-server={server.name}>
-              <div className="proxy-row-main">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="h1-status-dot" data-tone={server.connected ? 'running' : undefined}
-                    title={server.connected ? '已连接' : '未连接'} aria-hidden="true" />
-                  <span className="dash-truncate text-sm font-semibold">{server.name}</span>
-                  <span className="dash-kind">{server.transport === 'stdio' ? 'stdio' : 'HTTP'}</span>
-                  {server.source && <span className="dash-kind">{server.source}</span>}
-                </div>
-                <code className="proxy-row-target dash-truncate" title={target}>{target}</code>
-                {server.description && <p className="settings-help dash-truncate">{server.description}</p>}
-                {toolNames && <p className="settings-help wrap-anywhere">工具：{toolNames.length ? toolNames.join('、') : '无'}</p>}
+            return <li key={server.name} className="item-card" data-proxy-server={server.name} data-enabled={server.enabled}>
+              <div className="item-card-head">
+                <span className="h1-status-dot" data-tone={server.connected ? 'running' : undefined}
+                  title={server.connected ? '已连接' : '未连接'} aria-hidden="true" />
+                <span className="item-card-title dash-truncate" title={server.name}>{server.name}</span>
+                <Switch checked={server.enabled} aria-label={`启用 ${server.name}`} onCheckedChange={value => { void toggle(server, value); }} />
               </div>
-              <div className="proxy-row-actions">
+              <div className="item-card-tags">
+                <span className="dash-kind">{server.transport === 'stdio' ? 'stdio' : 'HTTP'}</span>
+                {server.source && <span className="dash-kind">{server.source}</span>}
+                {toolNames && <span className="dash-kind" title={toolNames.join('、')}>{toolNames.length} 个工具</span>}
+              </div>
+              <code className="item-card-code dash-truncate" title={target}>{target}</code>
+              {server.description && <p className="item-card-desc" title={server.description}>{server.description}</p>}
+              <div className="item-card-foot">
                 <button type="button" className="h1-tag" disabled={testing === server.name} onClick={() => { void test(server); }} data-proxy-test>
                   {testing === server.name ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <RefreshCw size={12} aria-hidden="true" />}测试
                 </button>
+                <span className="flex-1" />
                 <Button type="button" variant="ghost" size="icon-sm" aria-label={`编辑 ${server.name}`} onClick={() => setEditing(server)}><Pencil /></Button>
                 <Button type="button" variant="ghost" size="icon-sm" aria-label={`删除 ${server.name}`} onClick={() => { void remove(server); }}><Trash2 /></Button>
-                <Switch checked={server.enabled} aria-label={`启用 ${server.name}`} onCheckedChange={value => { void toggle(server, value); }} />
               </div>
             </li>;
           })}
