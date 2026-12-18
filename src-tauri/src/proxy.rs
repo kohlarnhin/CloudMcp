@@ -6,7 +6,9 @@
 use crate::store::{err, AppResult, Store};
 use axum::http::{HeaderName, HeaderValue};
 use rmcp::{
-    model::{CallToolRequestParams, CallToolResult, JsonObject, Tool},
+    model::{
+        CallToolRequestParams, CallToolResult, ClientConfig, JsonObject, ProtocolVersion, Tool,
+    },
     service::RunningService,
     transport::{
         streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport,
@@ -50,7 +52,7 @@ pub struct ProxyServer {
 }
 
 struct Live {
-    service: RunningService<RoleClient, ()>,
+    service: RunningService<RoleClient, ClientConfig>,
     config: ProxyServer,
     tools: Mutex<Option<Vec<Tool>>>,
     last_used: Mutex<Instant>,
@@ -330,7 +332,10 @@ fn expand(value: &str) -> AppResult<String> {
 
 // ---------- connections ----------
 
-async fn connect(config: &ProxyServer) -> AppResult<RunningService<RoleClient, ()>> {
+async fn connect(config: &ProxyServer) -> AppResult<RunningService<RoleClient, ClientConfig>> {
+    // serve() sends initialize, which MCP removed in 2026-07-28.
+    let client =
+        ClientConfig::default().with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
     let service = match config.transport.as_str() {
         "stdio" => {
             let env = login_env();
@@ -352,7 +357,7 @@ async fn connect(config: &ProxyServer) -> AppResult<RunningService<RoleClient, (
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|e| format!("无法启动 {}：{e}", config.command))?;
-            tokio::time::timeout(CONNECT_TIMEOUT, ().serve(transport))
+            tokio::time::timeout(CONNECT_TIMEOUT, client.serve(transport))
                 .await
                 .map_err(|_| "连接超时".to_owned())?
                 .map_err(|e| format!("初始化失败：{e}"))?
@@ -370,7 +375,7 @@ async fn connect(config: &ProxyServer) -> AppResult<RunningService<RoleClient, (
                 StreamableHttpClientTransportConfig::with_uri(expand(&config.url)?)
                     .custom_headers(headers),
             );
-            tokio::time::timeout(CONNECT_TIMEOUT, ().serve(transport))
+            tokio::time::timeout(CONNECT_TIMEOUT, client.serve(transport))
                 .await
                 .map_err(|_| "连接超时".to_owned())?
                 .map_err(|e| format!("初始化失败：{e}"))?
@@ -896,7 +901,8 @@ const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');
 rl.on('line', (line) => {
   const m = JSON.parse(line);
   if (m.id === undefined) return;
-  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'mock', version: '1.0.0' } } });
+  // Like MCP Toolbox, let initialize for 2026-07-28 fall through to -32601.
+  if (m.method === 'initialize' && m.params.protocolVersion !== '2026-07-28') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'mock', version: '1.0.0' } } });
   else if (m.method === 'tools/list') send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'echo', description: 'Echo text', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } }] } });
   else if (m.method === 'tools/call') send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'echo:' + m.params.arguments.text + ':' + process.env.MOCK_SUFFIX }] } });
   else send({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'unknown' } });
