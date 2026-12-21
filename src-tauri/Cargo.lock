@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "cloudmcp"
-version = "0.3.9-beta.1"
+version = "0.3.9"
 dependencies = [
  "axum",
  "base64 0.22.1",
