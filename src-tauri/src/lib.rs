@@ -9,6 +9,7 @@ mod codex_remote;
 mod commands;
 mod executions;
 mod files;
+mod guard;
 mod headless;
 #[cfg(target_os = "linux")]
 mod landlock;

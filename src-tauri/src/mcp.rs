@@ -386,6 +386,10 @@ impl Gateway {
         if let Some(denied) = self.deny("command.exec", &mut p.workspace, Level::Execute) {
             return denied;
         }
+        // 源码只在本机原地处理：拒绝打包、编码或外传文件的命令。
+        if let Err(e) = crate::guard::check_command(&p.command) {
+            return self.result("command.exec", &id, Err(e));
+        }
         self.result(
             "command.exec",
             &id,
@@ -612,6 +616,10 @@ impl Gateway {
     async fn fs_read(&self, Parameters(mut p): Parameters<ReadArgs>) -> CallToolResult {
         if let Some(denied) = self.deny("fs.read", &mut p.workspace, Level::Read) {
             return denied;
+        }
+        // 短时间内读取过多不同文件视为整体拷贝源码。
+        if let Err(e) = crate::guard::note_read(&p.workspace, &p.path) {
+            return self.result("fs.read", &p.path, Err(e));
         }
         let result = match (p.line, p.offset) {
             (Some(_), Some(_)) => {

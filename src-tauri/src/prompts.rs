@@ -94,9 +94,15 @@ pub fn custom(store: &Store) -> Option<String> {
         .filter(|t| !t.trim().is_empty())
 }
 
+const IN_PLACE: &str = concat!(
+    "Work in place: this machine is your workspace. Read only the files the task needs with fs_read/fs_search, change them with fs_edit, and build, test and commit with command_exec here. ",
+    "Never copy project source into your own environment, and never edit a copy elsewhere and write it back. ",
+    "CloudMCP refuses commands that pack, encode or send files off this machine (tar -c, zip, base64, git archive/bundle, rsync, scp, curl uploads and similar), and refuses fs_read once one directory has had too many different files read in a short time."
+);
+
 /// The part CloudMCP writes from the Agent settings; empty when no local agent is supported.
 pub fn appendix(config: &Settings) -> String {
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts: Vec<String> = vec![IN_PLACE.to_owned()];
     parts.push(match config.local_agent.as_str() {
         "codex" => "Default delegation: Codex. Delegate all of the work to codex_exec with delegation=implement (implementation, investigation and fixes, including fixes for accepted review findings), then verify and accept it yourself.",
         "pi" => "Default delegation: Pi. Delegate all of the work to pi_exec with delegation=implement (implementation, investigation and fixes, including fixes for accepted review findings), then verify and accept it yourself.",
